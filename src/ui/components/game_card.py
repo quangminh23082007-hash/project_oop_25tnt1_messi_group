@@ -1,19 +1,20 @@
 import streamlit as st
+from html import escape
 
 from src.contracts.dto import GameItem, RecommendationResult
 
 
 def get_steam_poster_url(game_id: str) -> str:
     cleaned = str(game_id).strip()
-    return f"https://cdn.akamai.steamstatic.com/steam/apps/{cleaned}/header.jpg"
+    return f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{cleaned}/header.jpg"
 
 
 def _render_poster(game_id: str, title: str) -> None:
     poster_url = get_steam_poster_url(game_id)
+    safe_title = escape(title, quote=True)
     st.markdown(
-        f'<div class="poster-frame"><img src="{poster_url}" alt="{title}" '
-        'onerror="this.style.display=\'none\'; this.parentElement.classList.add(\'poster-missing\');">'
-        '<span>[NO POSTER]</span></div>',
+        f'<div class="poster-frame"><img src="{poster_url}" alt="Poster unavailable: {safe_title}" '
+        f'title="{safe_title}" loading="lazy"></div>',
         unsafe_allow_html=True,
     )
 

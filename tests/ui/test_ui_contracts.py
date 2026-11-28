@@ -66,10 +66,10 @@ def test_recommend_baseline_contract():
 
 def test_steam_poster_url_generation():
     url = get_steam_poster_url("570")
-    assert url == "https://cdn.akamai.steamstatic.com/steam/apps/570/header.jpg"
+    assert url == "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/570/header.jpg"
 
     url_trimmed = get_steam_poster_url("  730 \n")
-    assert url_trimmed == "https://cdn.akamai.steamstatic.com/steam/apps/730/header.jpg"
+    assert url_trimmed == "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/730/header.jpg"
 
 
 def test_handle_ui_error_catches_recsys_exceptions():
