@@ -23,6 +23,25 @@ py -3.10 -m venv .venv
 
 Trên Linux hoặc macOS, dùng trình thông dịch `.venv/bin/python` tương ứng. Để chạy Data với Parquet, cài thêm nhóm phụ thuộc `data` của [`pyproject.toml`](pyproject.toml). Cấu hình đóng gói bao gồm toàn bộ các tầng trong `src`. Các lệnh benchmark bên dưới chạy từ mã nguồn trong repo.
 
+## Dữ liệu (Kaggle)
+
+Do dung lượng lớn, bộ dữ liệu không được lưu trực tiếp trong repo mà được cung cấp qua Kaggle:
+
+- **Dataset gốc (`data/raw/`)**: [synnix/gamedataset](https://www.kaggle.com/datasets/synnix/gamedataset)
+- **Dataset sau khi xử lý (`data/processed/`)**: [synnix/processed-gamedata](https://www.kaggle.com/datasets/synnix/processed-gamedata)
+
+Sau khi tải về và đặt vào thư mục tương ứng, có thể chạy tầng Data bằng lệnh:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.data.data_layer --data-dir ./data/processed
+```
+
+Hoặc tái tạo lại dữ liệu đã xử lý từ nguồn gốc:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.data.data_layer --raw-dir ./data/raw --output-dir ./data/processed --rebuild
+```
+
 ## Chạy giao diện
 
 Cài nhóm phụ thuộc UI rồi khởi động Streamlit:
