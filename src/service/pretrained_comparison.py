@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+from time import perf_counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 import numpy as np
 
@@ -21,11 +23,36 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class PretrainedComparisonMetadata:
+    """Read-only comparison view; adapters retain the existing bundle arrays."""
+
+    provenance: Any
+    users: Any
+    items: Any
+    seen: Any
+
+
+class PretrainedComparisonModel(Protocol):
+    """Public serving contract needed by the legacy comparison service."""
+
+    @property
+    def comparison_metadata(self) -> PretrainedComparisonMetadata: ...
+
+    @property
+    def model_name(self) -> str: ...
+
+    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool) -> Sequence[RecommendationResult]: ...
+
+
+@dataclass(frozen=True)
 class _BundleDescriptor:
     fingerprint: str
-    users: tuple[str, ...]
-    items: tuple[str, ...]
-    seen: np.ndarray
+    user_count: int
+    item_count: int
+    user_digest: bytes
+    item_digest: bytes
+    seen_count: int
+    seen_digest: bytes
 
 
 class PretrainedComparisonService:
@@ -33,9 +60,10 @@ class PretrainedComparisonService:
 
     def __init__(
         self,
-        models: Mapping[str, Any],
+        models: Mapping[str, PretrainedComparisonModel],
         model_errors: Optional[Mapping[str, tuple[str, str]]] = None,
     ) -> None:
+        startup_started = perf_counter()
         if not isinstance(models, Mapping):
             raise ConfigurationError("models must map display names to loaded pretrained models.")
         if model_errors is not None and not isinstance(model_errors, Mapping):
@@ -60,12 +88,16 @@ class PretrainedComparisonService:
 
         self._descriptors: dict[str, _BundleDescriptor] = {}
         self._compatibility_errors: dict[str, tuple[str, str]] = {}
+        self.validation_seconds: dict[str, float] = {}
         for name, model in self._models.items():
+            validation_started = perf_counter()
             try:
                 descriptor, error = self._describe_bundle(model)
             except Exception as exc:
                 descriptor = None
                 error = f"Could not inspect bundle metadata: {type(exc).__name__}: {exc}"
+            self.validation_seconds[name] = perf_counter() - validation_started
+            logger.info("Validated pretrained bundle %s in %.3f seconds", name, self.validation_seconds[name])
             if error is not None:
                 self._compatibility_errors[name] = ("DataValidationError", error)
             else:
@@ -82,82 +114,92 @@ class PretrainedComparisonService:
             )
             for name in self._models:
                 self._compatibility_errors.setdefault(name, ("DataValidationError", reason))
-            self._reference_users: frozenset[str] = frozenset()
+            self._reference_users: Mapping[str, int] = {}
+            self.startup_seconds = perf_counter() - startup_started
             return
 
         reference = self._descriptors[self._reference_name]
-        self._reference_users = frozenset(reference.users)
+        # Reuse the loaded model's mapping; building a second million-user set
+        # would need substantial extra memory for no benefit here.
+        self._reference_users = self._models[self._reference_name].comparison_metadata.users
         for name, descriptor in self._descriptors.items():
-            if (
-                descriptor.fingerprint != reference.fingerprint
-                or descriptor.users != reference.users
-                or descriptor.items != reference.items
-                or not np.array_equal(descriptor.seen, reference.seen)
-            ):
+            if descriptor != reference:
                 self._compatibility_errors[name] = (
                     "DataValidationError",
                     f"Pretrained model '{name}' does not share the reference data, mappings, and history.",
                 )
+        self.startup_seconds = perf_counter() - startup_started
 
     @staticmethod
-    def _describe_bundle(model: Any) -> tuple[Optional[_BundleDescriptor], Optional[str]]:
+    def _digest_ids(values: Sequence[str]) -> bytes:
+        digest = hashlib.sha256()
+        for value in values:
+            encoded = value.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "little"))
+            digest.update(encoded)
+        return digest.digest()
+
+    @staticmethod
+    def _describe_bundle(model: PretrainedComparisonModel) -> tuple[Optional[_BundleDescriptor], Optional[str]]:
         """Read and validate the metadata this legacy comparison needs."""
-        provenance = getattr(model, "provenance", None)
+        metadata = getattr(model, "comparison_metadata", None)
+        if not isinstance(metadata, PretrainedComparisonMetadata):
+            return None, "Bundle comparison metadata is missing or malformed."
+        provenance = metadata.provenance
         if not isinstance(provenance, Mapping):
             return None, "Bundle provenance is missing or malformed."
         fingerprint = provenance.get("data_fingerprint")
         if not isinstance(fingerprint, str) or not fingerprint.strip():
             return None, "Bundle source data fingerprint is missing or malformed."
 
-        users_map = getattr(model, "_users", None)
+        users_map = metadata.users
         if not isinstance(users_map, Mapping):
             return None, "Bundle user mapping is missing or malformed."
-        users = tuple(users_map.keys())
-        if (
-            any(not isinstance(user, str) or not user.strip() for user in users)
-            or len(set(users)) != len(users)
-            or tuple(users_map.values()) != tuple(range(len(users)))
-        ):
-            return None, "Bundle user mapping is not a valid ordered raw-ID mapping."
+        user_digest = hashlib.sha256()
+        for index, (user, mapped_index) in enumerate(users_map.items()):
+            if not isinstance(user, str) or not user.strip() or type(mapped_index) is not int or mapped_index != index:
+                return None, "Bundle user mapping is not a valid ordered raw-ID mapping."
+            encoded = user.encode("utf-8")
+            user_digest.update(len(encoded).to_bytes(8, "little"))
+            user_digest.update(encoded)
 
-        raw_items = getattr(model, "_items", None)
+        raw_items = metadata.items
         if isinstance(raw_items, (str, bytes)) or not isinstance(raw_items, Sequence):
             return None, "Bundle item mapping is missing or malformed."
-        items = tuple(raw_items)
-        if (
-            any(not isinstance(item, str) or not item.strip() for item in items)
-            or len(set(items)) != len(items)
-        ):
-            return None, "Bundle item mapping contains invalid or duplicate raw IDs."
+        item_ids: set[str] = set()
+        for item in raw_items:
+            if not isinstance(item, str) or not item.strip() or item in item_ids:
+                return None, "Bundle item mapping contains invalid or duplicate raw IDs."
+            item_ids.add(item)
+        item_digest = PretrainedComparisonService._digest_ids(raw_items)
 
-        raw_seen = getattr(model, "_seen", None)
+        raw_seen = metadata.seen
         try:
             seen = np.asarray(raw_seen)
         except (TypeError, ValueError):
             return None, "Bundle interaction history is missing or malformed."
-        if (
-            seen.ndim != 2
-            or seen.shape[1] != 2
-            or seen.dtype.kind not in "iu"
-            or (seen.size and (
-                (seen < 0).any()
-                or (seen[:, 0] >= len(users)).any()
-                or (seen[:, 1] >= len(items)).any()
-            ))
-        ):
+        if seen.ndim != 2 or seen.shape[1] != 2 or seen.dtype.kind not in "iu":
             return None, "Bundle interaction history has invalid shape or indices."
-        if len(seen) > 1:
-            ordered = (seen[1:, 0] > seen[:-1, 0]) | (
-                (seen[1:, 0] == seen[:-1, 0]) & (seen[1:, 1] > seen[:-1, 1])
+        seen_digest = hashlib.sha256()
+        previous: Optional[tuple[int, int]] = None
+        for start in range(0, len(seen), 65536):
+            chunk = seen[start:start + 65536]
+            if (chunk[:, 0] >= len(users_map)).any() or (chunk[:, 1] >= len(raw_items)).any() or (chunk < 0).any():
+                return None, "Bundle interaction history has invalid shape or indices."
+            ordered = (chunk[1:, 0] > chunk[:-1, 0]) | (
+                (chunk[1:, 0] == chunk[:-1, 0]) & (chunk[1:, 1] > chunk[:-1, 1])
             )
-            if not ordered.all():
+            first = (int(chunk[0, 0]), int(chunk[0, 1]))
+            if (previous is not None and first <= previous) or not ordered.all():
                 return None, "Bundle interaction history must be sorted and contain unique pairs."
+            previous = (int(chunk[-1, 0]), int(chunk[-1, 1]))
+            canonical = np.ascontiguousarray(chunk, dtype="<i8")
+            seen_digest.update(memoryview(canonical).cast("B"))
 
-        # Own a compact snapshot so later mutation cannot silently change the
-        # compatibility decision made during service construction.
-        seen = np.array(seen, dtype=np.int64, copy=True)
-        seen.flags.writeable = False
-        return _BundleDescriptor(fingerprint.strip(), users, items, seen), None
+        return _BundleDescriptor(
+            fingerprint.strip(), len(users_map), len(raw_items), user_digest.digest(),
+            item_digest, len(seen), seen_digest.digest(),
+        ), None
 
     @property
     def available_models(self) -> tuple[str, ...]:
@@ -239,4 +281,4 @@ class PretrainedComparisonService:
         return ComparisonResult(user_id=user_id, results=results)
 
 
-__all__ = ["PretrainedComparisonService"]
+__all__ = ["PretrainedComparisonMetadata", "PretrainedComparisonModel", "PretrainedComparisonService"]

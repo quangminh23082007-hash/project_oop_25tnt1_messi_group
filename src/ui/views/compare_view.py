@@ -19,8 +19,8 @@ def render_compare_view(service: UIRecommendationService) -> None:
                    "Điểm chỉ dùng để xếp hạng bên trong từng model, không dùng để chọn model tốt hơn.")
     else:
         st.caption(
-            "So sánh BPR và TextBPR trên cùng benchmark, mapping và lịch sử đã tương tác. "
-            "Bundle cũ không có metadata genre/giá đã xác minh; điểm giữa hai model không cùng thang đo."
+            "Các bundle chỉ được so sánh sau khi Service xác minh cùng dữ liệu, mapping và lịch sử tương tác. "
+            "Bundle cũ thiếu metadata genre/giá đã xác minh; điểm của các model có thể khác thang đo."
         )
     names = service.available_models
     selected_models = st.multiselect(

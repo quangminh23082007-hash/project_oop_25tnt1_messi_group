@@ -1,8 +1,11 @@
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import src.integration as integration
+from src.contracts.exceptions import ConfigurationError
+from src.ui.bootstrap import get_service
 
 
 class FakePretrainedService:
@@ -40,6 +43,118 @@ def test_real_factory_wraps_pretrained_service(monkeypatch, tmp_path):
     assert service.supports_catalog_filters is False
     assert service.supports_model_comparison is True
     assert service.available_models == ("BPR", "TextBPR")
+
+
+def test_real_modes_and_comparison_share_loaded_model(monkeypatch, tmp_path):
+    paths = {kind: tmp_path / kind / "cpu" for kind in integration.PRETRAINED_MODELS}
+    for folder in paths.values():
+        _write_bundle_files(folder)
+    monkeypatch.setattr(integration, "model_dir_for", paths.__getitem__)
+    loaded = []
+
+    class Facade:
+        model_name = "stub"
+        allow_cold_start_fallback = True
+
+        def __init__(self):
+            self.model = object()
+
+    def load(folder, *, allow_cold_start_fallback):
+        loaded.append(folder)
+        return Facade()
+
+    monkeypatch.setattr(integration.PretrainedServiceFacade, "load", load)
+    bpr = integration.create_real_service("bpr")
+    text = integration.create_real_service("text-bpr")
+    assert integration._load_pretrained_recommender("bpr") is bpr._service.model
+    assert integration._load_pretrained_recommender("text-bpr") is text._service.model
+    assert len(loaded) == 2
+
+
+def test_comparison_validation_is_shared_across_modes(monkeypatch, tmp_path):
+    folders = {kind: tmp_path / kind / "cpu" for kind in integration.PRETRAINED_MODELS}
+    for folder in folders.values():
+        _write_bundle_files(folder)
+    monkeypatch.setattr(integration, "model_dir_for", folders.__getitem__)
+
+    class Model:
+        model_name = "bpr"
+        provenance = {"data_fingerprint": "same"}
+        _users = {"u0": 0}
+        _items = ("g0", "g1")
+        _seen = np.asarray([[0, 0]], dtype=np.int64)
+
+        def recommend_games(self, user_id, *, top_k, exclude_played):
+            return []
+
+    class Facade:
+        model_name = "bpr"
+        allow_cold_start_fallback = True
+
+        def __init__(self):
+            self.model = Model()
+
+    monkeypatch.setattr(
+        integration.PretrainedServiceFacade, "load",
+        lambda folder, *, allow_cold_start_fallback: Facade(),
+    )
+    first = integration.create_real_service("bpr")
+    second = integration.create_real_service("text-bpr")
+    first.compare_recommendations("u0", ["BPR"])
+    second.compare_recommendations("u0", ["TextBPR"])
+    assert first._comparison_service is second._comparison_service
+
+
+def test_legacy_adapter_exposes_read_only_metadata_without_copying_history():
+    class Legacy:
+        model_name = "bpr"
+        provenance = {"data_fingerprint": "same"}
+        _users = {"u0": 0}
+        _items = ("g0", "g1")
+
+        def __init__(self):
+            self._seen = np.asarray([[0, 0]], dtype=np.int64)
+
+        def recommend_games(self, user_id, *, top_k, exclude_played):
+            return []
+
+    legacy = Legacy()
+    adapter = integration.LegacyPretrainedComparisonAdapter(legacy)
+    metadata = adapter.comparison_metadata
+    assert np.shares_memory(metadata.seen, legacy._seen)
+    assert not metadata.seen.flags.writeable
+    with pytest.raises(TypeError):
+        metadata.users["u0"] = 1
+    with pytest.raises(ValueError):
+        metadata.seen[0, 0] = 1
+
+
+def test_changed_bundle_is_rejected_without_loading_a_second_copy(monkeypatch, tmp_path):
+    folder = tmp_path / "bpr" / "cpu"
+    _write_bundle_files(folder)
+    loaded = []
+
+    def load(path, *, allow_cold_start_fallback):
+        loaded.append(path)
+        return FakePretrainedService()
+
+    monkeypatch.setattr(integration.PretrainedServiceFacade, "load", load)
+    original = integration._load_shared_facade(folder)
+    assert integration._load_shared_facade(folder) is original
+    (folder / "weights.npz").write_bytes(b"changed weights")
+    with pytest.raises(ConfigurationError, match="Restart the app"):
+        integration._load_shared_facade(folder)
+    assert len(loaded) == 1
+
+
+def test_cached_ui_service_detects_newly_installed_bundle(monkeypatch, tmp_path):
+    folders = {kind: tmp_path / kind / "cpu" for kind in integration.PRETRAINED_MODELS}
+    monkeypatch.setattr(integration, "model_dir_for", folders.__getitem__)
+    monkeypatch.setattr(integration, "_startup_inventory", None)
+    get_service("demo")
+    _write_bundle_files(folders["bpr"])
+    with pytest.raises(ConfigurationError, match="Restart the app"):
+        get_service("demo")
 
 
 def test_real_factory_keeps_ui_and_reports_missing_bundle_per_model(monkeypatch, tmp_path):
@@ -80,7 +195,12 @@ def test_missing_primary_bundle_does_not_block_other_model_comparison(monkeypatc
             return []
 
     loaded_model = LoadedModel()
-    monkeypatch.setattr(integration, "_load_pretrained_recommender", lambda model_kind: loaded_model)
+    def load(model_kind):
+        if model_kind == "bpr":
+            raise FileNotFoundError("BPR bundle is missing")
+        return loaded_model
+
+    monkeypatch.setattr(integration, "_load_pretrained_recommender", load)
 
     service = integration.create_real_service("bpr")
     result = service.compare_recommendations("u0", ["BPR", "TextBPR"])

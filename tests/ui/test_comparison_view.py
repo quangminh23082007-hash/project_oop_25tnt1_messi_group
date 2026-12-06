@@ -16,9 +16,10 @@ def idle_apptest_loop(monkeypatch):
     # and closes it. Use a socket-free idle loop so Windows localhost policy
     # cannot block the test runner while creating its self-pipe. Async code is
     # deliberately outside this fixture's coverage.
-    monkeypatch.setattr(
-        local_script_runner, "asyncio", SimpleNamespace(new_event_loop=asyncio.BaseEventLoop)
-    )
+    if hasattr(local_script_runner, "asyncio"):
+        monkeypatch.setattr(
+            local_script_runner, "asyncio", SimpleNamespace(new_event_loop=asyncio.BaseEventLoop)
+        )
 
 
 def comparison_app():
@@ -49,7 +50,7 @@ def legacy_app():
 def unavailable_primary_app():
     import numpy as np
     from src.contracts.dto import RecommendationResult
-    from src.service.pretrained_comparison import PretrainedComparisonService
+    from src.service.pretrained_comparison import PretrainedComparisonMetadata, PretrainedComparisonService
     from src.ui.service_adapter import UIServiceAdapter
     from src.ui.views.compare_view import render_compare_view
 
@@ -59,6 +60,10 @@ def unavailable_primary_app():
         _users = {"u0": 0}
         _items = ("g0", "g1")
         _seen = np.asarray([[0, 0]], dtype=np.int64)
+
+        @property
+        def comparison_metadata(self):
+            return PretrainedComparisonMetadata(self.provenance, self._users, self._items, self._seen)
         allow_cold_start_fallback = True
 
         def recommend_games(self, user_id, *, top_k, exclude_played):

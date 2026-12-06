@@ -1,6 +1,7 @@
 import streamlit as st
 
 from src.contracts.exceptions import RecSysError
+from src.pretrained_catalog import PRETRAINED_MODELS
 from src.ui.bootstrap import SERVICE_MODES, default_service_mode, get_service
 from src.ui.styles import load_clean_css
 from src.ui.views.benchmark_view import render_benchmark_view
@@ -21,12 +22,15 @@ def main() -> None:
     st.title("HỆ THỐNG ĐỀ XUẤT GAME")
     st.caption("Lớp 25TNT1 - Nhóm Messi")
 
-    mode_labels = {
-        "demo": "Demo",
-        "bpr": "Dataset thật - BPR",
-        "text-bpr": "Dataset thật - TextBPR",
-    }
-    default_mode = default_service_mode()
+    mode_labels = {"demo": "Demo", **{
+        kind: f"Benchmark Kaggle - {spec.display_name}"
+        for kind, spec in PRETRAINED_MODELS.items()
+    }}
+    try:
+        default_mode = default_service_mode()
+    except RecSysError as exc:
+        st.error(str(exc))
+        st.stop()
     with st.sidebar:
         st.markdown("### Nguồn dữ liệu")
         service_mode = st.selectbox(
@@ -38,8 +42,6 @@ def main() -> None:
         )
         if service_mode == "demo":
             st.info("Đang dùng dữ liệu minh họa tích hợp sẵn.")
-        else:
-            st.success(f"Đang dùng model {service_mode.upper()} đã train trên dữ liệu thật.")
 
     previous_mode = st.session_state.get("_active_service_mode")
     if previous_mode is not None and previous_mode != service_mode:
@@ -54,6 +56,17 @@ def main() -> None:
         st.error(f"Không thể khởi tạo chế độ {mode_labels[service_mode]}: {exc}")
         st.caption("Hãy kiểm tra model_info.json và weights.npz trong artifacts/models.")
         st.stop()
+
+    if service_mode != "demo":
+        with st.sidebar:
+            message = (
+                f"Checkpoint {mode_labels[service_mode]} trên benchmark Kaggle. "
+                "ID nguồn chưa được xác minh là tài khoản Steam."
+            )
+            if service.is_ready:
+                st.success(message)
+            else:
+                st.warning(f"{message} Bundle đã chọn chưa tải được.")
 
     st.caption(f"Nguồn hiện tại: {mode_labels[service_mode]} · Model: {service.model_name}")
 

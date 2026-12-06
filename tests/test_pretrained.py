@@ -49,6 +49,10 @@ class PretrainedTests(unittest.TestCase):
 
     def test_personalized_scores_history_and_source_metadata(self):
         model = PretrainedRecommender.load(self.bundle)
+        with self.assertRaises(ValueError):
+            model._seen[0, 0] = 1
+        with self.assertRaises(TypeError):
+            model._users['known'] = 1
         rows = model.recommend_games('known', top_k=10)
         self.assertEqual([r.game_id for r in rows], ['g2', 'g3'])
         self.assertEqual([r.predicted_score for r in rows], [1., 0.])

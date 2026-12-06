@@ -4,6 +4,7 @@ This does not fabricate a v1 training Dataset or claim v1 evaluation provenance.
 Load once at backend startup. The large encoder and GPU are not used here.
 """
 from numbers import Integral, Real
+from types import MappingProxyType
 import math
 import numpy as np
 from src.contracts.dto import GameItem, RecommendationResult
@@ -25,9 +26,10 @@ class PretrainedRecommender:
             obj._model, obj._popularity, info, obj._seen = load_bundle(folder)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise DataValidationError(f"Cannot load the trained model bundle: {exc}") from exc
-        obj._users = {u: i for i, u in enumerate(info['user_ids'])}
+        obj._users = MappingProxyType({u: i for i, u in enumerate(info['user_ids'])})
         obj._items = tuple(info['item_ids'])
-        obj._item_map = {item: i for i, item in enumerate(obj._items)}
+        obj._item_map = MappingProxyType({item: i for i, item in enumerate(obj._items)})
+        obj._seen.flags.writeable = False
         obj._catalog = cls._validate_catalog(info.get("catalog"))
         obj.model_name = obj._model.source
         obj.allow_cold_start_fallback = allow_cold_start_fallback
