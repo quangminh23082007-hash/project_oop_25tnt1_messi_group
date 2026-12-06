@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 from typing import Any
+from inspect import Parameter, signature
+
+from src.contracts.exceptions import ConfigurationError
 
 
 def _call(service: Any, name: str, limit: int = 12) -> list[str]:
     provider = getattr(service, name, None)
     if not callable(provider):
-        return []
-    try:
+        raise ConfigurationError(f"UI service does not provide {name}().")
+    params = signature(provider).parameters
+    if "limit" in params or any(param.kind == Parameter.VAR_KEYWORD for param in params.values()):
         values = provider(limit=limit)
-    except TypeError:
-        try:
-            values = provider()
-        except (AttributeError, TypeError, ValueError):
-            return []
-    except (AttributeError, TypeError, ValueError):
-        return []
+    else:
+        values = provider()
     values = [str(value) for value in values if str(value).strip()]
     if len(values) <= limit:
         return values
