@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from math import isfinite
 from numbers import Integral, Real
-from typing import Any
+from typing import Any, Literal
 import numpy as np
 from .exceptions import ConfigurationError, DataValidationError
 
@@ -105,6 +105,27 @@ class RecommendationResult:
 
 
 @dataclass(frozen=True)
+class ModelComparisonResult:
+    """One registry entry's outcome; scores are not comparable across models."""
+
+    model_name: str
+    status: Literal["success", "error"]
+    recommendations: tuple[RecommendationResult, ...] = ()
+    error_code: str | None = None
+    error_message: str | None = None
+    actual_model_name: str | None = None
+    is_fallback: bool = False
+
+
+@dataclass(frozen=True)
+class ComparisonResult:
+    """Outcomes keyed by registry name, in the requested model order."""
+
+    user_id: str
+    results: dict[str, ModelComparisonResult]
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     n_factors: int = 16
     learning_rate: float = 0.01
@@ -197,5 +218,6 @@ class EvaluationResult:
 
 
 __all__ = ["InteractionRecord", "Interaction", "ReviewRecord", "GameItem", "ScoredItem",
-           "RecommendationResult", "ModelConfig", "ItemFeatures", "DatasetSplits",
+           "RecommendationResult", "ModelComparisonResult", "ComparisonResult",
+           "ModelConfig", "ItemFeatures", "DatasetSplits",
            "EvaluationResult", "UserEvaluation", "SkippedUser"]

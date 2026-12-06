@@ -3,6 +3,8 @@ from __future__ import annotations
 from numbers import Integral
 from typing import Any
 
+import numpy as np
+
 from src.contracts.dto import Interaction
 from src.contracts.exceptions import (
     ConfigurationError,
@@ -29,9 +31,16 @@ def validate_dataset(dataset: Any, role: str) -> None:
     if dataset is None:
         raise DataValidationError(f"{role} dataset cannot be None.")
 
+    # InteractionDataset keeps its canonical interactions in compact NumPy
+    # arrays. Accessing its public `interactions` property materializes millions
+    # of Python DTO objects, so validate the arrays directly when available.
+    native_arrays = all(
+        hasattr(dataset, name)
+        for name in ("_users", "_items", "_ratings", "_indptr", "_keys")
+    )
+
     required = (
         "split_name",
-        "interactions",
         "num_interactions",
         "num_users",
         "num_items",
@@ -45,6 +54,8 @@ def validate_dataset(dataset: Any, role: str) -> None:
         "get_user_positive_items",
         "iter_reviews",
     )
+    if not native_arrays:
+        required = ("interactions", *required)
     missing = [attr for attr in required if not hasattr(dataset, attr)]
     if missing:
         raise DataValidationError(
@@ -59,26 +70,73 @@ def validate_dataset(dataset: Any, role: str) -> None:
         if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
             raise DataValidationError(f"{role}.{name} must be a non-negative integer.")
 
-    try:
-        interaction_count = len(dataset.interactions)
-    except TypeError as exc:
-        raise DataValidationError(f"{role}.interactions must be a sequence.") from exc
+    if native_arrays:
+        interaction_count = len(dataset._users)
+    else:
+        try:
+            interaction_count = len(dataset.interactions)
+        except TypeError as exc:
+            raise DataValidationError(f"{role}.interactions must be a sequence.") from exc
 
     if interaction_count != dataset.num_interactions:
         raise DataValidationError(
             f"{role}.num_interactions must match the interactions sequence length."
         )
 
-    seen_pairs = set()
-    for interaction in dataset.interactions:
-        if not isinstance(interaction, Interaction):
-            raise DataValidationError(f"{role}.interactions must contain Interaction instances.")
-        if interaction.user_id >= dataset.num_users or interaction.item_id >= dataset.num_items:
-            raise DataValidationError(f"{role}.interactions contains an index outside the declared dimensions.")
-        pair = (int(interaction.user_id), int(interaction.item_id))
-        if pair in seen_pairs:
-            raise DataValidationError(f"{role}.interactions contains duplicate user-item pairs.")
-        seen_pairs.add(pair)
+    if native_arrays:
+        users = np.asarray(dataset._users)
+        items = np.asarray(dataset._items)
+        ratings = np.asarray(dataset._ratings)
+        keys = np.asarray(dataset._keys)
+        indptr = np.asarray(dataset._indptr)
+        if (
+            users.shape != (interaction_count,)
+            or items.shape != users.shape
+            or ratings.shape != users.shape
+            or keys.shape != users.shape
+            or indptr.shape != (dataset.num_users + 1,)
+            or indptr[0] != 0
+            or indptr[-1] != interaction_count
+            or (np.diff(indptr) < 0).any()
+            or (users < 0).any()
+            or (users >= dataset.num_users).any()
+            or (items < 0).any()
+            or (items >= dataset.num_items).any()
+            or not np.isfinite(ratings).all()
+            or not np.isin(ratings, (0.0, 1.0)).all()
+        ):
+            raise DataValidationError(f"{role} compact interaction arrays are malformed.")
+        if not np.array_equal(
+            np.bincount(users, minlength=dataset.num_users), np.diff(indptr)
+        ):
+            raise DataValidationError(f"{role} compact user offsets do not match interaction rows.")
+        stride = max(dataset.num_items, 1)
+        chunk_size = 1_000_000
+        for start in range(0, interaction_count, chunk_size):
+            end = min(start + chunk_size, interaction_count)
+            expected_keys = users[start:end] * stride + items[start:end]
+            if not np.array_equal(keys[start:end], expected_keys):
+                raise DataValidationError(f"{role} compact interaction keys are inconsistent.")
+            if start and keys[start] <= keys[start - 1]:
+                raise DataValidationError(f"{role}.interactions contains duplicate or unsorted user-item pairs.")
+            if end - start > 1 and (keys[start + 1:end] <= keys[start:end - 1]).any():
+                raise DataValidationError(f"{role}.interactions contains duplicate or unsorted user-item pairs.")
+    else:
+        expected_seen_by_user: dict[int, set[int]] = {}
+        expected_positive_by_user: dict[int, set[int]] = {}
+        for interaction in dataset.interactions:
+            if not isinstance(interaction, Interaction):
+                raise DataValidationError(f"{role}.interactions must contain Interaction instances.")
+            if interaction.user_id >= dataset.num_users or interaction.item_id >= dataset.num_items:
+                raise DataValidationError(f"{role}.interactions contains an index outside the declared dimensions.")
+            user_id = int(interaction.user_id)
+            item_id = int(interaction.item_id)
+            user_seen = expected_seen_by_user.setdefault(user_id, set())
+            if item_id in user_seen:
+                raise DataValidationError(f"{role}.interactions contains duplicate user-item pairs.")
+            user_seen.add(item_id)
+            if float(interaction.rating) == 1.0:
+                expected_positive_by_user.setdefault(user_id, set()).add(item_id)
 
     for mapper_name in ("user_mapper", "item_mapper"):
         mapper = getattr(dataset, mapper_name)
@@ -94,7 +152,7 @@ def validate_dataset(dataset: Any, role: str) -> None:
             or not callable(getattr(mapper, "to_raw", None))
         ):
             raise DataValidationError(f"{role}.{mapper_name} does not satisfy IdMapper.")
-        raw_ids = []
+        raw_ids = set()
         for index in range(int(mapper_size)):
             try:
                 raw_id = mapper.to_raw(index)
@@ -104,20 +162,19 @@ def validate_dataset(dataset: Any, role: str) -> None:
                 raise DataValidationError(
                     f"{role}.{mapper_name} cannot round-trip internal index {index}."
                 ) from exc
-            if not isinstance(raw_id, str) or not raw_id.strip() or round_trip != index or not contains:
+            if (
+                not isinstance(raw_id, str)
+                or not raw_id.strip()
+                or round_trip != index
+                or not contains
+                or raw_id in raw_ids
+            ):
                 raise DataValidationError(
                     f"{role}.{mapper_name} has an invalid raw/internal ID order."
                 )
-            raw_ids.append(raw_id)
-        if len(set(raw_ids)) != len(raw_ids):
-            raise DataValidationError(f"{role}.{mapper_name} contains duplicate raw IDs.")
+            raw_ids.add(raw_id)
 
-    expected_seen = {(int(row.user_id), int(row.item_id)) for row in dataset.interactions}
-    expected_positive = {
-        (int(row.user_id), int(row.item_id))
-        for row in dataset.interactions
-        if float(row.rating) == 1.0
-    }
+    # Compare histories once per user, reusing compact arrays for native datasets.
     for user_id in range(dataset.num_users):
         try:
             seen = set(dataset.get_user_seen_items(user_id))
@@ -127,14 +184,19 @@ def validate_dataset(dataset: Any, role: str) -> None:
         try:
             checked_seen_values = checked_indices(list(seen), dataset.num_items)
             checked_positive_values = checked_indices(list(positive), dataset.num_items)
-            checked_seen = {(user_id, int(item_id)) for item_id in checked_seen_values}
-            checked_positive = {(user_id, int(item_id)) for item_id in checked_positive_values}
+            checked_seen = {int(item_id) for item_id in checked_seen_values}
+            checked_positive = {int(item_id) for item_id in checked_positive_values}
         except Exception as exc:
             raise DataValidationError(f"{role} history contains invalid item indices.") from exc
         if not checked_positive.issubset(checked_seen):
             raise DataValidationError(f"{role} positive history must be a subset of seen history.")
-        expected_user_seen = {pair for pair in expected_seen if pair[0] == user_id}
-        expected_user_positive = {pair for pair in expected_positive if pair[0] == user_id}
+        if native_arrays:
+            user_slice = slice(int(indptr[user_id]), int(indptr[user_id + 1]))
+            expected_user_seen = set(items[user_slice].tolist())
+            expected_user_positive = set(items[user_slice][ratings[user_slice] == 1.0].tolist())
+        else:
+            expected_user_seen = expected_seen_by_user.get(user_id, set())
+            expected_user_positive = expected_positive_by_user.get(user_id, set())
         if checked_seen != expected_user_seen or checked_positive != expected_user_positive:
             raise DataValidationError(
                 f"{role} history does not match its interaction records for user {user_id}."

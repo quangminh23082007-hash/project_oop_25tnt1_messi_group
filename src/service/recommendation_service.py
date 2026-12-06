@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import logging
 from importlib import import_module
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence
 
 import numpy as np
 
 from src.contracts.dto import (
+    ComparisonResult,
     EvaluationResult,
     GameItem,
+    ModelComparisonResult,
     RecommendationResult,
     ScoredItem,
 )
@@ -42,6 +45,9 @@ from src.service.validators import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 class RecommendationService:
     """Facade coordinating model inference, data access, filtering, and evaluation."""
 
@@ -52,6 +58,8 @@ class RecommendationService:
         allow_cold_start_fallback: bool = False,
         fallback_model: Optional[BaseRecommender] = None,
         train_dataset: Optional[Any] = None,
+        *,
+        model_registry: Optional[Mapping[str, BaseRecommender]] = None,
     ) -> None:
         if not isinstance(model, BaseRecommender):
             raise InvalidParameterError("model must be an instance of BaseRecommender.")
@@ -63,6 +71,12 @@ class RecommendationService:
             validate_fallback_model(fallback_model)
 
         self._model = model
+        self._model_registry: dict[str, BaseRecommender] = {}
+        if model_registry is not None:
+            if not isinstance(model_registry, Mapping):
+                raise InvalidParameterError("model_registry must map model names to BaseRecommender instances.")
+            for name, registered_model in model_registry.items():
+                self.register_model(name, registered_model)
         self._evaluator = evaluator
         self._allow_cold_start_fallback = allow_cold_start_fallback
         self._fallback_model: Optional[BaseRecommender] = fallback_model
@@ -100,6 +114,22 @@ class RecommendationService:
     @property
     def model_name(self) -> str:
         return self._model.name
+
+    @property
+    def available_models(self) -> tuple[str, ...]:
+        """Registered names, including models whose readiness may later fail."""
+        return tuple(self._model_registry)
+
+    def register_model(self, name: str, model: BaseRecommender, *, replace: bool = False) -> None:
+        """Register without training; validate dataset compatibility at comparison time."""
+        name = validate_id(name, "model name")
+        if not isinstance(model, BaseRecommender):
+            raise InvalidParameterError("registered model must be a BaseRecommender.")
+        if not isinstance(replace, bool):
+            raise InvalidParameterError("replace must be a boolean.")
+        if not replace and name in self._model_registry and self._model_registry[name] is not model:
+            raise InvalidParameterError(f"Model name '{name}' is already registered.")
+        self._model_registry[name] = model
 
     @property
     def fallback_model(self) -> Optional[BaseRecommender]:
@@ -348,6 +378,75 @@ class RecommendationService:
             self._fit_model(new_model, self._train_dataset, fit_kwargs, "Replacement model")
         self._model = new_model
 
+    def compare_recommendations(
+        self,
+        raw_user_id: str,
+        model_names: Sequence[str],
+        top_k: int = 10,
+        exclude_played: bool = True,
+        genre_filter: Any = None,
+        max_price: Optional[float] = None,
+    ) -> ComparisonResult:
+        """Compare registered models using the service's train snapshot and filters.
+
+        Shared input/user errors raise normally. Missing, unready, incompatible,
+        or failing models produce separate error entries. This method does not
+        train registered models or switch the primary model. A user without a
+        positive train profile cannot produce a meaningful model comparison.
+        """
+        raw_user_id = validate_id(raw_user_id, "raw_user_id")
+        top_k = validate_top_k(top_k)
+        if not isinstance(exclude_played, bool):
+            raise InvalidParameterError("exclude_played must be a boolean.")
+        criteria = parse_filter_criteria(genre_filter, max_price)
+        if isinstance(model_names, (str, bytes)) or not isinstance(model_names, Sequence) or not model_names:
+            raise InvalidParameterError("model_names must be a non-empty sequence of names.")
+        names = tuple(validate_id(name, "model name") for name in model_names)
+        if len(set(names)) != len(names):
+            raise InvalidParameterError("model_names must not contain duplicates.")
+        if self._train_dataset is None:
+            raise ModelNotFittedError("Service must have a train dataset before comparing models.")
+
+        # Shared user failures apply to the whole request. The single-model
+        # API retains its independent cold-start fallback behavior.
+        user_idx = self._user_idx(raw_user_id)
+        if not self._positive_items(user_idx):
+            raise ColdStartError(
+                f"User '{raw_user_id}' has no positive train interactions; "
+                "choose a user with a trained profile to compare models."
+            )
+
+        results: dict[str, ModelComparisonResult] = {}
+        for name in names:
+            model = self._model_registry.get(name)
+            try:
+                if model is None:
+                    raise ConfigurationError(f"Model '{name}' is not registered.")
+                if not model.is_fitted:
+                    raise ModelNotFittedError(f"Model '{name}' is not fitted.")
+                if not model_matches_dataset(model, self._train_dataset):
+                    raise DataValidationError(
+                        f"Model '{name}' dimensions/fingerprints do not match the service train dataset."
+                    )
+                rows = self._recommend_games_for_model(
+                    model, name, raw_user_id, top_k, exclude_played, criteria
+                )
+                results[name] = ModelComparisonResult(
+                    model_name=name, status="success", recommendations=tuple(rows),
+                    actual_model_name=model.name,
+                )
+            except RecSysError as exc:
+                results[name] = ModelComparisonResult(
+                    model_name=name, status="error", error_code=type(exc).__name__, error_message=str(exc)
+                )
+            except Exception:
+                logger.exception("Comparison failed for registered model %r", name)
+                results[name] = ModelComparisonResult(
+                    model_name=name, status="error", error_code="ModelExecutionError",
+                    error_message=f"Model '{name}' failed during recommendation.",
+                )
+        return ComparisonResult(user_id=raw_user_id, results=results)
+
     def recommend_games(
         self,
         raw_user_id: str,
@@ -362,7 +461,20 @@ class RecommendationService:
             raise InvalidParameterError("exclude_played must be a boolean.")
         criteria = parse_filter_criteria(genre_filter, max_price)
         self._ensure_ready()
+        return self._recommend_games_for_model(
+            self._model, self.model_name, raw_user_id, top_k, exclude_played, criteria
+        )
 
+    def _recommend_games_for_model(
+        self,
+        model: BaseRecommender,
+        model_name: str,
+        raw_user_id: str,
+        top_k: int,
+        exclude_played: bool,
+        criteria: FilterCriteria,
+    ) -> List[RecommendationResult]:
+        """Apply the same candidate, fallback, and catalog policy to any fitted model."""
         is_fallback = False
         mapped_user_idx: Optional[int] = None
 
@@ -396,7 +508,7 @@ class RecommendationService:
                 request_k = max(top_k, self._train_dataset.num_items)
             else:
                 request_k = top_k
-            scored_items = self._model.recommend(
+            scored_items = model.recommend(
                 mapped_user_idx,
                 self._train_dataset,
                 top_k=request_k,
@@ -415,7 +527,7 @@ class RecommendationService:
             active_model_name = (
                 self._fallback_model.name
                 if is_fallback and self._fallback_model is not None and getattr(self._fallback_model, "name", None)
-                else self.model_name
+                else model_name
             )
             results.append(to_recommendation_result(
                 scored, game, len(results) + 1, active_model_name, is_fallback
@@ -429,7 +541,7 @@ class RecommendationService:
             and request_k < self._train_dataset.num_items
             and len(scored_items) == request_k
         ):
-            all_scored = self._model.recommend(
+            all_scored = model.recommend(
                 mapped_user_idx,
                 self._train_dataset,
                 top_k=self._train_dataset.num_items,
@@ -446,7 +558,7 @@ class RecommendationService:
                 if not game_passes_filters(game, criteria):
                     continue
                 results.append(to_recommendation_result(
-                    scored, game, len(results) + 1, self.model_name, is_fallback=False
+                    scored, game, len(results) + 1, model_name, is_fallback=False
                 ))
                 seen_result_ids.add(raw_game_id)
                 if len(results) == top_k:

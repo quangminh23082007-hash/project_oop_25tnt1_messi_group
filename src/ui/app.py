@@ -4,6 +4,7 @@ from src.contracts.exceptions import RecSysError
 from src.ui.bootstrap import SERVICE_MODES, default_service_mode, get_service
 from src.ui.styles import load_clean_css
 from src.ui.views.benchmark_view import render_benchmark_view
+from src.ui.views.compare_view import render_compare_view
 from src.ui.views.game_catalog_view import render_game_catalog_view
 from src.ui.views.recommend_view import render_recommend_view
 from src.ui.views.user_profile_view import render_user_profile_view
@@ -43,7 +44,7 @@ def main() -> None:
     previous_mode = st.session_state.get("_active_service_mode")
     if previous_mode is not None and previous_mode != service_mode:
         for key in tuple(st.session_state):
-            if key.startswith(("rec_", "profile_", "catalog_", "benchmark_")):
+            if key.startswith(("rec_", "profile_", "catalog_", "benchmark_", "compare_")):
                 del st.session_state[key]
     st.session_state["_active_service_mode"] = service_mode
 
@@ -56,11 +57,18 @@ def main() -> None:
 
     st.caption(f"Nguồn hiện tại: {mode_labels[service_mode]} · Model: {service.model_name}")
 
-    tab_rec, tab_prof, tab_cat, tab_bench = st.tabs([
+    if not service.is_ready:
+        st.warning(
+            "Model của chế độ này chưa khả dụng. Các tab cần model sẽ báo lỗi riêng; "
+            "tab So sánh model vẫn có thể dùng những bundle đã nạp được."
+        )
+
+    tab_rec, tab_prof, tab_cat, tab_bench, tab_compare = st.tabs([
         "Đề xuất Game",
         "Hồ sơ Người chơi",
         "Danh mục Catalog",
         "Quản lý & Đối chuẩn",
+        "So sánh model",
     ])
 
     with tab_rec:
@@ -74,6 +82,9 @@ def main() -> None:
 
     with tab_bench:
         render_benchmark_view(service)
+
+    with tab_compare:
+        render_compare_view(service)
 
 
 if __name__ == "__main__":

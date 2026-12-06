@@ -135,6 +135,7 @@ def create_demo_service() -> RecommendationService:
         fallback_model=fallback_model,
         allow_cold_start_fallback=True,
         train_dataset=dataset,
+        model_registry={model.name: model, fallback_model.name: fallback_model},
     )
     return svc
 
