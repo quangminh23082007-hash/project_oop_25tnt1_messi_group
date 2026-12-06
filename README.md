@@ -32,7 +32,7 @@ Cài nhóm phụ thuộc UI rồi khởi động Streamlit:
 .\.venv\Scripts\python.exe -m streamlit run src/ui/app.py
 ```
 
-Trong thanh bên, chọn **Demo**, **Dataset thật - BPR** hoặc **Dataset thật - TextBPR**.
+Trong thanh bên, chọn **Demo**, **Benchmark Kaggle - BPR** hoặc **Benchmark Kaggle - TextBPR**.
 Chế độ BPR/TextBPR chỉ xuất hiện sau khi giao diện mở nhưng cần bundle tương ứng tại
 `artifacts/models/bpr/cpu` hoặc `artifacts/models/text_bpr/cpu`. Khi thiếu bundle,
 giao diện sẽ báo chính xác file cần cài. Có thể đặt chế độ mặc định trước khi chạy:
@@ -51,7 +51,9 @@ Hai bundle CPU được phát hành riêng với mã nguồn. Tải [BPR và Tex
 .\.venv\Scripts\python.exe -B scripts/recommend.py --model bpr --user "!" --k 10
 ```
 
-`!` là một ID trong dữ liệu huấn luyện. Người dùng chưa có hồ sơ nhận đề xuất theo độ phổ biến mặc định. Dùng `--no-fallback` khi cần kiểm tra hành vi báo lỗi. Khi tích hợp ứng dụng, nạp `PretrainedRecommender` một lần lúc khởi động và chuyển lịch sử của ứng dụng qua `extra_seen`. Dùng ID ứng dụng riêng và giữ ánh xạ của bundle cho người dùng nguồn.
+`!` là một ID nguồn trong benchmark Kaggle, không được xác minh là tài khoản Steam. Các bundle giữ nguyên mapping và lịch sử của thí nghiệm; phép chia ngẫu nhiên dùng cho benchmark khám phá, không mô phỏng dự đoán tương lai. Người dùng chưa có hồ sơ nhận đề xuất theo độ phổ biến mặc định. Dùng `--no-fallback` khi cần kiểm tra hành vi báo lỗi. Khi tích hợp ứng dụng, nạp `PretrainedRecommender` một lần lúc khởi động và chuyển lịch sử của ứng dụng qua `extra_seen`. Dùng ID ứng dụng riêng và giữ ánh xạ của bundle cho người dùng nguồn.
+
+Các checkpoint được train từ benchmark Kaggle đã chuẩn bị, không phải dữ liệu tài khoản Steam live. Báo cáo nguồn đánh dấu user identity chưa xác minh và phép chia interaction ngẫu nhiên; vì vậy kết quả không đại diện cho dự đoán theo thời gian. Metadata TextBPR hiện ghi nhận feature text được tạo, trong khi report prepared hiện có ghi không có review text; cần đối chiếu provenance feature trước khi khẳng định nguồn review cụ thể.
 
 ## Chạy benchmark
 

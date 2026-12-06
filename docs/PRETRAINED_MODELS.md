@@ -80,8 +80,32 @@ PyTorch, CUDA, transformer model or raw dataset is needed for inference.
 The inference API deliberately does not pretend to be a newly fitted v1
 BaseRecommender. Compact legacy bundles lack v1 split/review fingerprints and the
 full labelled train Dataset. Do not force them through Service.train(), fabricate
-fingerprints or evaluate them as v1 experiments. The Service owner can add a
-separate load_pretrained factory that delegates inference to this loader.
+fingerprints or evaluate them as v1 experiments. The existing pretrained
+facade delegates inference to this loader through its own contract.
+
+## Comparing installed bundles in the UI
+
+The comparison tab registers supported legacy bundles explicitly in
+`src/pretrained_catalog.py`. The shared facade cache loads each configured path
+once per app process; single-model pages and the comparison tab use the same
+instance. Do not modify or install bundles while the app is running: restart
+the app after any artifact change. The app reports a configuration error if it
+detects a changed bundle, including a newly installed bundle.
+
+For every comparison the service checks the source fingerprint, ordered user
+and item mappings, and sorted interaction history. A model with incompatible
+data gets a separate error result. Other algorithms require their own loader
+or adapter before they can be added to the legacy catalog. A bundle discovered
+on disk is not registered automatically. `PretrainedComparisonService` receives
+models through a public `comparison_metadata` view and `recommend_games()`;
+`LegacyPretrainedComparisonAdapter` is the only integration component that
+reads the format-3 model's private mapping and history. It exposes a read-only
+view of the existing history array without duplicating it.
+
+To measure startup latency and sampled process RAM on installed bundles, run
+`python scripts/benchmark_comparison_startup.py` in a fresh process from the
+repository root. It reports load time, validation time per model, RSS before
+and after, sampled peak RSS, and independent load/compatibility errors.
 
 `raw_user_id` refers to the original source mapping. New application accounts must
 not be linked by display-name similarity. Unknown users automatically receive global
