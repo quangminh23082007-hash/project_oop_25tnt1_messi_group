@@ -429,7 +429,8 @@ class RecommendationService:
                         f"Model '{name}' dimensions/fingerprints do not match the service train dataset."
                     )
                 rows = self._recommend_games_for_model(
-                    model, name, raw_user_id, top_k, exclude_played, criteria
+                    model, name, raw_user_id, top_k, exclude_played, criteria,
+                    shared_candidate_policy=True,
                 )
                 results[name] = ModelComparisonResult(
                     model_name=name, status="success", recommendations=tuple(rows),
@@ -473,6 +474,8 @@ class RecommendationService:
         top_k: int,
         exclude_played: bool,
         criteria: FilterCriteria,
+        *,
+        shared_candidate_policy: bool = False,
     ) -> List[RecommendationResult]:
         """Apply the same candidate, fallback, and catalog policy to any fitted model."""
         is_fallback = False
@@ -508,7 +511,11 @@ class RecommendationService:
                 request_k = max(top_k, self._train_dataset.num_items)
             else:
                 request_k = top_k
-            scored_items = model.recommend(
+            recommend = (
+                BaseRecommender.recommend.__get__(model, BaseRecommender)
+                if shared_candidate_policy else model.recommend
+            )
+            scored_items = recommend(
                 mapped_user_idx,
                 self._train_dataset,
                 top_k=request_k,
@@ -541,7 +548,11 @@ class RecommendationService:
             and request_k < self._train_dataset.num_items
             and len(scored_items) == request_k
         ):
-            all_scored = model.recommend(
+            recommend = (
+                BaseRecommender.recommend.__get__(model, BaseRecommender)
+                if shared_candidate_policy else model.recommend
+            )
+            all_scored = recommend(
                 mapped_user_idx,
                 self._train_dataset,
                 top_k=self._train_dataset.num_items,

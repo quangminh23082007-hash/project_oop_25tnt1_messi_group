@@ -23,6 +23,11 @@ class FailingModel(StubModel):
         raise RuntimeError("score backend unavailable")
 
 
+class IgnoringPolicyModel(StubModel):
+    def recommend(self, *args, **kwargs):
+        raise AssertionError("Comparison must enforce the shared candidate policy")
+
+
 class TestModelComparison(unittest.TestCase):
     def setUp(self):
         self.data = StubDataset()
@@ -65,6 +70,13 @@ class TestModelComparison(unittest.TestCase):
         for entry in result.results.values():
             self.assertEqual(entry.status, "success")
             self.assertEqual([row.game_id for row in entry.recommendations], ["g3"])
+
+    def test_comparison_uses_shared_candidate_policy_even_if_model_overrides_recommend(self):
+        model = IgnoringPolicyModel("Custom").fit(self.data)
+        self.service.register_model("Custom", model)
+        result = self.service.compare_recommendations("u0", ["Custom"], top_k=2)
+        self.assertEqual(result.results["Custom"].status, "success")
+        self.assertTrue(all(row.game_id not in {"g0", "g1"} for row in result.results["Custom"].recommendations))
 
     def test_failure_unregistered_and_mismatched_models_do_not_lose_other_results(self):
         self.service.register_model("Broken", FailingModel("Broken").fit(self.data))
