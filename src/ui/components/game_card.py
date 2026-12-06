@@ -1,22 +1,12 @@
 import streamlit as st
-from html import escape
 
 from src.contracts.dto import GameItem, RecommendationResult
+from src.ui.components.poster_art import create_game_poster
 
 
-def get_steam_poster_url(game_id: str) -> str:
-    cleaned = str(game_id).strip()
-    return f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{cleaned}/header.jpg"
-
-
-def _render_poster(game_id: str, title: str) -> None:
-    poster_url = get_steam_poster_url(game_id)
-    safe_title = escape(title, quote=True)
-    st.markdown(
-        f'<div class="poster-frame"><img src="{poster_url}" alt="Poster unavailable: {safe_title}" '
-        f'title="{safe_title}" loading="lazy"></div>',
-        unsafe_allow_html=True,
-    )
+def _render_poster(game_id: str, title: str, genres: tuple[str, ...]) -> None:
+    poster = create_game_poster(game_id, title, genres)
+    st.image(poster, use_container_width=True)
 
 
 def render_recommendation_card(result: RecommendationResult) -> None:
@@ -30,7 +20,7 @@ def render_recommendation_card(result: RecommendationResult) -> None:
 
     col_img, col_info = st.columns([1, 2.5])
     with col_img:
-        _render_poster(result.game_id, result.title)
+        _render_poster(result.game_id, result.title, result.genres)
 
     with col_info:
         st.markdown(
@@ -60,7 +50,7 @@ def render_game_card(game: GameItem) -> None:
 
     col_img, col_info = st.columns([1, 2.5])
     with col_img:
-        _render_poster(game.item_id, game.title)
+        _render_poster(game.item_id, game.title, game.genres)
 
     with col_info:
         st.markdown(
