@@ -8,6 +8,7 @@ Supports:
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import copy
 from importlib import import_module
 from numbers import Integral, Real
 from pathlib import Path
@@ -188,7 +189,8 @@ class PretrainedServiceFacade:
 
         if is_native:
             self._is_native = True
-            self._recommender = model
+            self._recommender = copy(model)
+            model = self._recommender
             self._model = model
             self._allow_cold_start_fallback = allow_cold_start_fallback
             if hasattr(model, "allow_cold_start_fallback"):
@@ -568,6 +570,42 @@ class PretrainedServiceFacade:
             raise DataValidationError("catalog lookup must return a GameItem instance.")
         return game
 
+    def new_session(self, *, history_store=None, account_id=None):
+        """Share fitted arrays, but own configuration and runtime history.
+
+        Persistent history requires an explicit application-authenticated account.
+        The raw dataset user ID is not an authentication identity.
+        """
+        if (history_store is None) != (account_id is None):
+            raise InvalidParameterError("history_store and account_id must be supplied together.")
+        if account_id is not None:
+            account_id = validate_id(account_id, "account_id")
+        session = copy(self)
+        session._extra_seen_raw = defaultdict(set)
+        session._extra_seen = defaultdict(set)
+        session._history_store = history_store
+        session._history_account = account_id
+        if self._is_native:
+            session._recommender = copy(self._recommender)
+            session._model = session._recommender
+        return session
+
+    def _refresh_history(self, raw_user_id):
+        store = getattr(self, "_history_store", None)
+        if store is not None:
+            raw_ids = store.read(self._history_account, raw_user_id)
+            if raw_ids:
+                self._extra_seen_raw[raw_user_id] = set(raw_ids)
+            else:
+                self._extra_seen_raw.pop(raw_user_id, None)
+            if not self._is_native and self._user_mapper.contains_raw(raw_user_id):
+                self._extra_seen[int(self._user_mapper.to_idx(raw_user_id))] = self._item_indices_for_raw_ids(raw_ids)
+
+    def get_interaction_snapshot(self, raw_user_id):
+        raw_user_id = validate_id(raw_user_id, "raw_user_id")
+        self._refresh_history(raw_user_id)
+        return tuple(sorted(self._extra_seen_raw.get(raw_user_id, ())))
+
     def record_user_interaction(
         self,
         raw_user_id: str,
@@ -580,9 +618,13 @@ class PretrainedServiceFacade:
         if isinstance(rating, bool) or not isinstance(rating, Real) or float(rating) not in (0.0, 1.0):
             raise InvalidParameterError("rating must be exactly 0.0 or 1.0.")
 
+        self.get_game_details(raw_game_id)
+        if not self._is_native and not self._item_mapper.contains_raw(raw_game_id):
+            raise UnknownItemError(f"Game '{raw_game_id}' is not in item mapper.")
+        store = getattr(self, "_history_store", None)
+        if store is not None:
+            store.record(self._history_account, raw_user_id, raw_game_id, float(rating))
         if self._is_native:
-            if hasattr(self._recommender, "_items") and raw_game_id not in getattr(self._recommender, "_item_map", set(self._recommender._items)):
-                raise UnknownItemError(f"Game '{raw_game_id}' is not in item mapper.")
             # Runtime history belongs to the session, not to the fitted
             # mapping.  This deliberately accepts a new UI user.
             self._extra_seen_raw[raw_user_id].add(raw_game_id)
@@ -594,8 +636,6 @@ class PretrainedServiceFacade:
                 u_idx = int(self._user_mapper.to_idx(raw_user_id))
                 i_idx = int(self._item_mapper.to_idx(raw_game_id))
                 self._extra_seen[u_idx].add(i_idx)
-                if rating == 1.0:
-                    self._user_positive_items.setdefault(u_idx, set()).add(i_idx)
 
     def _get_combined_seen(self, user_idx: int) -> Set[int]:
         seen = set(self._user_seen_items.get(user_idx, ()))
@@ -617,6 +657,7 @@ class PretrainedServiceFacade:
         if not isinstance(exclude_played, bool):
             raise InvalidParameterError("exclude_played must be boolean.")
 
+        self._refresh_history(raw_user_id)
         if self._is_native:
             combined_extra: Set[str] = self._normalize_extra_seen(extra_seen)
             if raw_user_id in self._extra_seen_raw:
@@ -699,6 +740,7 @@ class PretrainedServiceFacade:
 
     def get_user_played_games(self, raw_user_id: str) -> List[GameItem]:
         raw_user_id = validate_id(raw_user_id, "raw_user_id")
+        self._refresh_history(raw_user_id)
         if self._is_native:
             if raw_user_id not in self._extra_seen_raw and hasattr(self._recommender, "_users") and raw_user_id not in self._recommender._users:
                 raise UnknownUserError(f"User '{raw_user_id}' is not in user mapper.")
@@ -801,6 +843,8 @@ class PretrainedServiceFacade:
         top_k = validate_top_k(top_k)
         if not isinstance(exclude_played, bool):
             raise InvalidParameterError("exclude_played must be boolean.")
+        if raw_user_id is not None:
+            self._refresh_history(validate_id(raw_user_id, "raw_user_id"))
         criteria = parse_filter_criteria(genre_filter, max_price)
         if raw_user_id is not None and not isinstance(raw_user_id, str):
             raise InvalidParameterError("raw_user_id must be a non-empty string or None.")

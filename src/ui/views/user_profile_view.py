@@ -7,6 +7,7 @@ from src.ui.service_protocol import UIRecommendationService
 
 @handle_ui_error
 def render_user_profile_view(service: UIRecommendationService) -> None:
+    st.caption("Lịch sử gốc được nạp từ dữ liệu. Tương tác mới mặc định chỉ tồn tại trong phiên hiện tại.")
     st.subheader("Hồ sơ người chơi")
 
     col_input, col_btn = st.columns([3, 1])

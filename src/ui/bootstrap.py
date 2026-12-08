@@ -155,15 +155,18 @@ def default_service_mode() -> str:
 
 
 def get_service(mode: str = "demo") -> UIRecommendationService:
-    """Check artifact stability even when Streamlit has cached the UI adapter."""
+    """Keep one adapter per browser session; check bundle stability on every rerun."""
     from src.integration import assert_bundle_inventory_unchanged
 
     assert_bundle_inventory_unchanged()
-    return _cached_ui_service(str(mode).strip().lower())
+    normalized = str(mode).strip().lower()
+    services = st.session_state.setdefault("_session_services", {})
+    if normalized not in services:
+        services[normalized] = _create_ui_service(normalized)
+    return services[normalized]
 
 
-@st.cache_resource(show_spinner="Đang khởi tạo hệ thống đề xuất...")
-def _cached_ui_service(mode: str) -> UIRecommendationService:
+def _create_ui_service(mode: str) -> UIRecommendationService:
     """Return the UI service for the selected demo or pretrained mode."""
     normalized = str(mode).strip().lower()
     if normalized == "demo":

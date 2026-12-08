@@ -42,6 +42,7 @@ comparison = service.compare_recommendations(
     exclude_played=True,
     genre_filter=None,
     max_price=None,
+    extra_seen=("game-reviewed-after-training",),
 )
 payload = asdict(comparison)  # có thể json.dumps(payload)
 for name, outcome in comparison.results.items():
@@ -124,7 +125,7 @@ Validate dataset gom history theo user trong một lượt quét interactions, r
 ## Kiểm chứng
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/service tests/ui -q
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 Test gồm lỗi riêng từng model, readiness/fingerprints, cold-start tách khỏi fallback,
@@ -132,3 +133,110 @@ lọc thiếu K/rỗng, candidate order, API một model, đăng ký/thay model,
 thật trên fixture nhỏ, và thao tác UI bằng Streamlit AppTest.
 Các test UI đồng bộ dùng idle event loop không mở socket; không kiểm tra network
 server, JavaScript trong trình duyệt hoặc tác vụ async.
+
+
+## Session state and interaction storage
+
+`get_service()` keeps each UI adapter in Streamlit session state. The process cache
+holds a private pretrained template; `create_real_service()` returns a new session
+facade and a lightweight native inference wrapper. Weights, mappings and training
+history are reused without copying the large arrays. Changing fallback or recording
+an interaction in one session does not change another session or the comparison
+backend. Comparison combines the fixed bundle history with one immutable runtime
+snapshot from the selected UI session/account. Every model receives the same raw-ID
+snapshot; new interactions cannot affect only the later models in that request.
+
+Runtime interactions are an exclusion overlay, not retraining: a positive click does
+not turn a user without a trained profile into a personalized user. The default
+history lasts only for the session; the original bundle history survives restart.
+
+Applications requiring durable history can explicitly supply a SQLite store:
+
+```python
+from src.service.history import SQLiteInteractionStore
+from src.service.pretrained import PretrainedServiceFacade
+
+store = SQLiteInteractionStore("runtime/history.sqlite3", namespace="catalog-v1")
+service = PretrainedServiceFacade.load(bundle_path, allow_cold_start_fallback=True)
+service = service.new_session(history_store=store, account_id=authenticated_account_id)
+service.record_user_interaction(raw_user_id, raw_game_id, rating=1.0)
+```
+
+Reuse the same database path, namespace and authenticated account after restart.
+The caller supplies the authenticated account; selecting a raw dataset user ID in
+this demo is not login. Namespace identifies the source ID space, so unrelated
+catalogs must use different namespaces. Records are scoped by namespace, account,
+and raw user ID. Reads refresh from storage, so explicitly shared account history
+is visible across instances. SQLite writes are transactional and failures propagate;
+there is no silent fallback to volatile memory. The UI does not automatically enable
+account persistence because it has no authentication flow.
+
+The single recommendation view uses an explicit price-filter checkbox. Disabled
+means `None`; enabled with zero means free games only. Unverified pretrained
+price/genre metadata remains disabled.
+
+Tests use package imports and helper modules, with importlib mode configured in
+`pyproject.toml`. Run the complete suite from the repository root using the command
+above.
+
+
+## Comparison runtime contract
+
+Both comparison services accept keyword-only `extra_seen=()`. IDs must be nonempty
+strings; they are normalized, deduplicated and frozen before running models. With
+`exclude_played=True`, these IDs join the training exclusions before selecting the
+final top K. With `exclude_played=False`, neither exclusion is applied. Runtime
+interactions do not retrain a model or establish a trained user profile.
+
+`UIServiceAdapter` defaults to the active session's `get_interaction_snapshot(user)`;
+applications can supply an explicit snapshot. `ComparisonResult.history_policy` is
+`train_plus_snapshot`, and `extra_seen` records the normalized snapshot actually
+used. API callers wanting train-only comparison pass an empty snapshot explicitly.
+The legacy model comparison adapter accepts `extra_seen`; a custom adapter must
+support it to compare with runtime history. Failure is reported per model rather
+than silently ignoring history.
+
+Unknown registry names return `ConfigurationError` entries in requested order.
+Shared invalid input and unknown users still reject the request. An empty result is
+successful when every eligible candidate has been excluded.
+
+The UI saves the result and its inputs in session state, including mode, model
+selection, user, K, filters and history snapshot. Ordinary reruns preserve successes
+and errors. Input/history changes or a failed new request discard the old result;
+mode changes also clear the saved comparison.
+
+## Benchmark provenance on the UI
+
+The UI reads `run_config.json` beside the selected summary and shows run/source,
+UTC timestamp, split, selected/evaluated/skipped users, cohort, history policy,
+candidate policy, K and aggregation. Checkpoint matching requires the actual SHA256
+of installed `weights.npz`, the SHA256 of `model_info.json`, and the data fingerprint.
+Checksums are cached by file signature; changed files are not silently accepted.
+Reports identify each row as matched, mismatched or unverified. Matching is evidence
+of byte/config consistency, not proof that the original data or evaluation is valid.
+
+New `save_results()` exports bind `summary.csv` to `run_config.json` through
+`artifacts.summary_sha256`. Existing reports are never rewritten to invent this
+proof. Reports without this digest or complete evaluation context remain visible as
+historical/unverified, but are not charted as verified current-model metrics. A
+current-model chart includes only matching checkpoint rows under a verified common
+cohort, split, candidate policy and user count. Demo services have no installed
+checkpoint identity and do not claim a historical report matches their demo models.
+
+## Optional hard deadlines
+
+Set `RECSYS_COMPARISON_TIMEOUT_SECONDS` to a positive finite number before starting
+the app, for example `60`. Restart after changing this setting. The default is unset:
+local models run in-process with shared loaded weights. When enabled, each installed
+legacy bundle executes in a disposable Python process. The deadline includes that
+worker's bundle load and recommendation; on expiry it is killed and reaped, returning
+`ModelTimeoutError` for that model, then comparison continues with the other models.
+It is not implemented as a thread that keeps running after the UI stops waiting.
+
+Isolation adds process startup, bundle reload and memory costs per model/request.
+Initial parent-side loading/metadata verification remains a startup operation and
+is outside the inference deadline. Custom/injected adapters must provide
+`recommend_with_timeout(user, timeout=..., ...)` with their own cancellable execution;
+otherwise they return a configuration error when a timeout is requested. External
+backends are not yet installed by this project. This option does not turn the local
+application into a distributed task queue.

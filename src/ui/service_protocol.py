@@ -70,6 +70,7 @@ class UIComparisonService(Protocol):
         exclude_played: bool = True,
         genre_filter: Any = None,
         max_price: Optional[float] = None,
+        *, extra_seen: Optional[Sequence[str]] = None,
     ) -> ComparisonResult: ...
 
 

@@ -9,7 +9,7 @@ from time import perf_counter
 
 import numpy as np
 
-from conftest import make_splits
+from tests.evaluation.helpers import make_splits
 from src.contracts.dto import EvaluationResult, ModelConfig
 from src.evaluation import EvaluationProtocol, Evaluator
 from src.evaluation.result import save_results
@@ -190,14 +190,11 @@ class ModelIntegrationTests(unittest.TestCase):
                         expected_rows,
                     )
 
-            self.assertEqual(
-                json.loads(
-                    paths["run_config"].read_text(
-                        encoding="utf-8"
-                    )
-                ),
-                metadata,
-            )
+            exported = json.loads(paths["run_config"].read_text(encoding="utf-8"))
+            import hashlib
+            self.assertEqual(exported.pop("artifacts")["summary_sha256"], hashlib.sha256(paths["summary"].read_bytes()).hexdigest())
+            self.assertEqual(exported, metadata)
+            self.assertNotIn("artifacts", metadata)
 
     def test_bpr_callback_receives_current_public_candidate(self):
         model = BPRMatrixFactorization(

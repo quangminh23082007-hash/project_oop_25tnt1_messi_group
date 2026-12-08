@@ -14,7 +14,7 @@ from src.contracts.exceptions import (
 )
 from src.service.pretrained import PretrainedDatasetProxy, PretrainedServiceFacade
 from src.service.recommendation_service import RecommendationService
-from tests.service.conftest import (
+from tests.service.helpers import (
     StubIdMapper,
     StubDataset,
     StubModel,

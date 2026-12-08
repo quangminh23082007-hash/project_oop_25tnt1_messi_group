@@ -4,6 +4,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from src.contracts.dto import ComparisonResult
 from src.contracts.exceptions import ConfigurationError
+from src.service.validators import normalize_extra_seen
 
 
 class UIServiceAdapter:
@@ -18,7 +19,9 @@ class UIServiceAdapter:
         comparison_service_factory: Optional[Callable[[], Any]] = None,
         comparison_model_names: Sequence[str] = (),
         unavailable_reason: Optional[str] = None,
+        benchmark_identity_provider=None,
     ) -> None:
+        self._benchmark_identity_provider = benchmark_identity_provider
         self._service = service
         self.mode = mode
         self._supports_catalog_filters = supports_catalog_filters
@@ -79,6 +82,13 @@ class UIServiceAdapter:
             return self._comparison_model_names
         return tuple(self._service.available_models)
 
+    def get_benchmark_identities(self):
+        return self._benchmark_identity_provider() if self._benchmark_identity_provider else {}
+
+    def get_interaction_snapshot(self, raw_user_id):
+        provider = getattr(self._service, "get_interaction_snapshot", None)
+        return provider(raw_user_id) if callable(provider) else ()
+
     def compare_recommendations(
         self,
         raw_user_id: str,
@@ -87,6 +97,7 @@ class UIServiceAdapter:
         exclude_played: bool = True,
         genre_filter: Any = None,
         max_price: Optional[float] = None,
+        *, extra_seen=None,
     ) -> ComparisonResult:
         if not self.supports_model_comparison:
             raise ConfigurationError("This service does not support model comparison.")
@@ -95,6 +106,8 @@ class UIServiceAdapter:
             if self._comparison_service is None:
                 self._comparison_service = self._comparison_service_factory()
             backend = self._comparison_service
+        snapshot = normalize_extra_seen(self.get_interaction_snapshot(raw_user_id) if extra_seen is None else extra_seen)
+        history_arguments = {"extra_seen": snapshot} if snapshot else {}
         return backend.compare_recommendations(
             raw_user_id=raw_user_id,
             model_names=model_names,
@@ -102,6 +115,7 @@ class UIServiceAdapter:
             exclude_played=exclude_played,
             genre_filter=genre_filter,
             max_price=max_price,
+            **history_arguments,
         )
 
     def __getattr__(self, name: str) -> Any:

@@ -10,7 +10,7 @@ from src.contracts.exceptions import (
 )
 from src.models import BPRMatrixFactorization, PopularityRecommender
 from src.service.recommendation_service import RecommendationService
-from tests.service.conftest import (
+from tests.service.helpers import (
     NegativeScoreModel,
     StubDataset,
     StubModel,

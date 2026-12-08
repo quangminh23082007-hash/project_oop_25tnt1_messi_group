@@ -41,6 +41,7 @@ from src.service.validators import (
     validate_evaluation_dataset,
     validate_fallback_model,
     validate_id,
+    normalize_extra_seen,
     validate_top_k,
 )
 
@@ -386,6 +387,7 @@ class RecommendationService:
         exclude_played: bool = True,
         genre_filter: Any = None,
         max_price: Optional[float] = None,
+        *, extra_seen: Sequence[str] = (),
     ) -> ComparisonResult:
         """Compare registered models using the service's train snapshot and filters.
 
@@ -394,6 +396,7 @@ class RecommendationService:
         train registered models or switch the primary model. A user without a
         positive train profile cannot produce a meaningful model comparison.
         """
+        snapshot = normalize_extra_seen(extra_seen)
         raw_user_id = validate_id(raw_user_id, "raw_user_id")
         top_k = validate_top_k(top_k)
         if not isinstance(exclude_played, bool):
@@ -430,7 +433,7 @@ class RecommendationService:
                     )
                 rows = self._recommend_games_for_model(
                     model, name, raw_user_id, top_k, exclude_played, criteria,
-                    shared_candidate_policy=True,
+                    shared_candidate_policy=True, extra_seen=frozenset(snapshot) if exclude_played else frozenset(),
                 )
                 results[name] = ModelComparisonResult(
                     model_name=name, status="success", recommendations=tuple(rows),
@@ -446,7 +449,7 @@ class RecommendationService:
                     model_name=name, status="error", error_code="ModelExecutionError",
                     error_message=f"Model '{name}' failed during recommendation.",
                 )
-        return ComparisonResult(user_id=raw_user_id, results=results)
+        return ComparisonResult(user_id=raw_user_id, results=results, history_policy="train_plus_snapshot", extra_seen=snapshot)
 
     def recommend_games(
         self,
@@ -476,6 +479,7 @@ class RecommendationService:
         criteria: FilterCriteria,
         *,
         shared_candidate_policy: bool = False,
+        extra_seen: frozenset[str] = frozenset(),
     ) -> List[RecommendationResult]:
         """Apply the same candidate, fallback, and catalog policy to any fitted model."""
         is_fallback = False
@@ -507,7 +511,7 @@ class RecommendationService:
         else:
             assert mapped_user_idx is not None
             # Over-fetch when filters are active to satisfy top_k
-            if criteria.genres is not None or criteria.max_price is not None:
+            if criteria.genres is not None or criteria.max_price is not None or extra_seen:
                 request_k = max(top_k, self._train_dataset.num_items)
             else:
                 request_k = top_k
@@ -525,6 +529,8 @@ class RecommendationService:
         results: List[RecommendationResult] = []
         for scored in scored_items:
             raw_game_id = self._raw_item_id(scored.item_idx)
+            if raw_game_id in extra_seen:
+                continue
             game = self._try_get_catalog_game(raw_game_id)
             if game is None:
                 continue

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import os
+import math
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from src.ui.components.game_card import render_recommendation_card
 from src.ui.components.metric_table import render_metric_table
 from src.ui.data import user_id_options
 from src.ui.service_protocol import UIRecommendationService
+from src.service.benchmark_audit import audit_report
 
 
 def _summary_path() -> Path:
@@ -36,8 +38,8 @@ def _summary_path() -> Path:
     return project_root / "results" / "summary.csv"
 
 
-def _load_summary() -> list[dict[str, Any]]:
-    path = _summary_path()
+def _load_summary(path: Path | None = None) -> list[dict[str, Any]]:
+    path = _summary_path() if path is None else path
     if not path.is_file():
         return []
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -80,28 +82,48 @@ def render_benchmark_view(service: UIRecommendationService) -> None:
         st.markdown(f"**Trạng thái:** `{'SẴN SÀNG' if service.is_ready else 'CHƯA SẴN SÀNG'}`")
     with col_toggle:
         current = service.allow_cold_start_fallback
-        enabled = st.toggle("Bật fallback cold-start", value=current)
+        enabled = st.toggle("Bật fallback cold-start", value=current, key="benchmark_fallback")
         if enabled != current:
             service.allow_cold_start_fallback = enabled
             st.rerun()
 
     st.divider()
     st.markdown('<div class="section-label">Quantitative Benchmark</div>', unsafe_allow_html=True)
-    rows = _load_summary()
+    summary_path = _summary_path()
+    rows = _load_summary(summary_path)
     if not rows:
         st.info("Chưa tìm thấy results/summary.csv. Hãy chạy benchmark offline để nạp dữ liệu.")
     else:
-        render_metric_table(rows)
+        identity_provider = getattr(service, "get_benchmark_identities", None)
+        identities = identity_provider() if callable(identity_provider) else {}
+        audit = audit_report(summary_path, rows, identities)
+        st.caption(f"Run: {audit['run_id']} | Nguồn: {audit['source']}")
+        st.caption(
+            f"Thời điểm UTC: {audit.get('created_at_utc') or 'không rõ'} | "
+            f"Split: {audit.get('split') or 'không rõ'} | "
+            f"User đánh giá: {audit.get('evaluated_users', 'không rõ')}"
+        )
+        if audit["comparable"]:
+            st.success("Đã đối chiếu phiên bản model và ngữ cảnh đánh giá. Chỉ biểu diễn model khớp bên dưới.")
+        else:
+            st.warning("Báo cáo lịch sử/chưa xác minh đầy đủ. Không dùng số liệu này để kết luận chất lượng model đang chạy.")
+        labels = {"matched": "Khớp checkpoint", "mismatch": "Khác checkpoint", "unknown": "Chưa xác minh"}
+        model_status = {entry["model"]: labels[entry["status"]] for entry in audit["models"]}
+        display_rows = [{**row, "Đối chiếu model": model_status.get(str(row.get("model_name", "")), "Chưa xác minh")} for row in rows]
+        render_metric_table(display_rows)
+        with st.expander("Phiên bản model và ngữ cảnh lần chạy"):
+            st.json(audit)
+        verified_names = {entry["model"] for entry in audit["models"] if entry["status"] == "matched"}
         model_key = next(
             (key for key in rows[0] if key.casefold() in {"model", "model_name", "name"}),
             None,
         )
         ndcg_key = _metric_key(rows, "NDCG@5")
-        if model_key and ndcg_key:
+        if audit["comparable"] and model_key and ndcg_key:
             chart_rows = [
                 {"Mô hình": str(row[model_key]), "NDCG@5": row[ndcg_key]}
                 for row in rows
-                if isinstance(row.get(ndcg_key), (int, float))
+                if str(row[model_key]) in verified_names and isinstance(row.get(ndcg_key), (int, float)) and math.isfinite(row[ndcg_key])
             ]
             if chart_rows:
                 st.markdown("**So sánh NDCG@5**")

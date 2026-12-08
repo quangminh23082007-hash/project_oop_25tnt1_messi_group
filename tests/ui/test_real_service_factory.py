@@ -45,6 +45,35 @@ def test_real_factory_wraps_pretrained_service(monkeypatch, tmp_path):
     assert service.available_models == ("BPR", "TextBPR")
 
 
+def test_real_factory_isolates_sessions_and_reuses_inference_arrays(monkeypatch, tmp_path):
+    from src.service.pretrained import PretrainedServiceFacade
+    from tests.service.test_pretrained import StubRealPretrainedRecommender
+
+    folder = tmp_path / "bundle"
+    _write_bundle_files(folder)
+    monkeypatch.setattr(integration, "model_dir_for", lambda kind: folder)
+    loads = []
+
+    def load(path, *, allow_cold_start_fallback):
+        loads.append(path)
+        return PretrainedServiceFacade(
+            StubRealPretrainedRecommender(), allow_cold_start_fallback=allow_cold_start_fallback
+        )
+
+    monkeypatch.setattr(PretrainedServiceFacade, "load", load)
+    first = integration.create_real_service("bpr")
+    second = integration.create_real_service("bpr")
+    assert first._service is not second._service
+    assert first.model._model is second.model._model
+    assert len(loads) == 1
+    first.allow_cold_start_fallback = False
+    assert second.allow_cold_start_fallback
+    assert integration._load_pretrained_recommender("bpr").allow_cold_start_fallback
+    first.record_user_interaction("u0", "g2")
+    assert first.recommend_games("u0", top_k=1)[0].game_id == "g3"
+    assert second.recommend_games("u0", top_k=1)[0].game_id == "g2"
+
+
 def test_real_modes_and_comparison_share_loaded_model(monkeypatch, tmp_path):
     paths = {kind: tmp_path / kind / "cpu" for kind in integration.PRETRAINED_MODELS}
     for folder in paths.values():

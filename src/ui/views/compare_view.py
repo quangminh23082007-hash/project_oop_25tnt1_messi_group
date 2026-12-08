@@ -22,6 +22,7 @@ def render_compare_view(service: UIRecommendationService) -> None:
             "Các bundle chỉ được so sánh sau khi Service xác minh cùng dữ liệu, mapping và lịch sử tương tác. "
             "Bundle cũ thiếu metadata genre/giá đã xác minh; điểm của các model có thể khác thang đo."
         )
+    st.caption("Loại game đã tương tác dùng lịch sử train và cùng một snapshot tương tác mới cho mọi model.")
     names = service.available_models
     selected_models = st.multiselect(
         "Model cần so sánh", names, default=list(names[:2]), key="compare_models"
@@ -43,21 +44,40 @@ def render_compare_view(service: UIRecommendationService) -> None:
         if st.checkbox("Giới hạn giá (USD)", key="compare_limit_price"):
             max_price = st.number_input("Giá tối đa", min_value=0.0, value=50.0, key="compare_max_price")
 
-    if not st.button("So sánh", key="compare_submit", type="primary", disabled=not selected_models):
-        return
-    try:
-        with st.spinner("Đang lấy đề xuất..."):
-            comparison = service.compare_recommendations(
-                raw_user_id=user_id,
-                model_names=selected_models,
-                top_k=top_k,
-                exclude_played=exclude_played,
-                genre_filter=genre_filter,
-                max_price=max_price,
-            )
-    except (ColdStartError, UnknownUserError):
-        st.warning("User này chưa có hồ sơ tương tác tích cực trong dữ liệu train. "
-                   "Hãy chọn user khác để so sánh các model.")
+    snapshot_provider = getattr(service, "get_interaction_snapshot", None)
+    snapshot = tuple(snapshot_provider(user_id)) if user_id.strip() and callable(snapshot_provider) else ()
+    request_key = (
+        getattr(service, "mode", ""), tuple(names), user_id, tuple(selected_models),
+        top_k, exclude_played, tuple(genre_filter or ()), max_price, snapshot,
+    )
+    saved = st.session_state.get("compare_saved_result")
+    if saved is not None and saved[0] != request_key:
+        st.session_state.pop("compare_saved_result", None)
+        saved = None
+        st.info("Đầu vào hoặc lịch sử đã thay đổi. Bấm So sánh để cập nhật kết quả.")
+    submitted = st.button("So sánh", key="compare_submit", type="primary", disabled=not selected_models)
+    if submitted:
+        st.session_state.pop("compare_saved_result", None)
+        try:
+            with st.spinner("Đang lấy đề xuất..."):
+                comparison = service.compare_recommendations(
+                    raw_user_id=user_id,
+                    model_names=selected_models,
+                    top_k=top_k,
+                    exclude_played=exclude_played,
+                    genre_filter=genre_filter,
+                    max_price=max_price,
+                    extra_seen=snapshot,
+                )
+        except (ColdStartError, UnknownUserError):
+            st.warning("User này chưa có hồ sơ tương tác tích cực trong dữ liệu train. "
+                       "Hãy chọn user khác để so sánh các model.")
+            return
+
+        st.session_state["compare_saved_result"] = (request_key, comparison)
+    elif saved is not None:
+        comparison = saved[1]
+    else:
         return
 
     entries = list(comparison.results.values())

@@ -36,6 +36,9 @@ def render_recommend_view(service: UIRecommendationService) -> None:
         )
         genre_filter = None if selected_genre == "Tất cả" else selected_genre
 
+        enable_price_filter = st.checkbox(
+            "Giới hạn giá (USD)", key="rec_limit_price", disabled=not catalog_filters,
+        )
         max_price_input = st.number_input(
             "Giá tối đa (USD)",
             min_value=0.0,
@@ -43,7 +46,7 @@ def render_recommend_view(service: UIRecommendationService) -> None:
             step=5.0,
             disabled=not catalog_filters,
         )
-        max_price = max_price_input if max_price_input > 0.0 else None
+        max_price = max_price_input if catalog_filters and enable_price_filter else None
         if not catalog_filters:
             st.caption("Bundle pretrained chưa có metadata giá/thể loại đã xác minh nên hai bộ lọc này được tắt.")
 

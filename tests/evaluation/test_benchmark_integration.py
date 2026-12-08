@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from conftest import legacy_fingerprint, make_legacy_fixture
+from tests.evaluation.helpers import legacy_fingerprint, make_legacy_fixture
 from src.contracts.exceptions import DataValidationError
 
 

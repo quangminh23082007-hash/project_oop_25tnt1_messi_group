@@ -123,6 +123,8 @@ class ComparisonResult:
 
     user_id: str
     results: dict[str, ModelComparisonResult]
+    history_policy: str = "train_only"
+    extra_seen: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

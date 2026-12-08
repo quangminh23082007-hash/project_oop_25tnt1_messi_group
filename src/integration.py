@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from copy import copy
 from pathlib import Path
 from functools import lru_cache
 from threading import RLock
@@ -21,8 +23,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 class LegacyPretrainedComparisonAdapter:
     """Translate the format-3 model internals once at the integration boundary."""
 
-    def __init__(self, model: object) -> None:
+    def __init__(self, model: object, bundle_path=None) -> None:
         self._model = model
+        self._bundle_path = Path(bundle_path).resolve() if bundle_path is not None else None
+        self._bundle_signature = _bundle_signature(self._bundle_path) if self._bundle_path is not None else None
         users = getattr(model, "_users", None)
         provenance = getattr(model, "provenance", None)
         seen = getattr(model, "_seen", None)
@@ -40,8 +44,22 @@ class LegacyPretrainedComparisonAdapter:
     def model_name(self) -> str:
         return self._model.model_name
 
-    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool):
-        return self._model.recommend_games(raw_user_id, top_k=top_k, exclude_played=exclude_played)
+    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool, extra_seen=()):
+        kwargs = dict(top_k=top_k, exclude_played=exclude_played)
+        if extra_seen:
+            kwargs["extra_seen"] = extra_seen
+        return self._model.recommend_games(raw_user_id, **kwargs)
+
+    def recommend_with_timeout(self, raw_user_id, *, timeout, **kwargs):
+        if self._bundle_path is None:
+            raise ConfigurationError("Isolated execution requires a configured bundle path.")
+        from src.service.comparison_worker import run_isolated
+        if _bundle_signature(self._bundle_path) != self._bundle_signature:
+            raise ConfigurationError("Bundle changed before isolated inference; restart the app.")
+        rows = run_isolated(self._bundle_path, raw_user_id, timeout=timeout, **kwargs)
+        if _bundle_signature(self._bundle_path) != self._bundle_signature:
+            raise ConfigurationError("Bundle changed during isolated inference; restart the app.")
+        return rows
 
 
 def model_dir_for(model_kind: str) -> Path:
@@ -138,7 +156,8 @@ def create_real_service(model_kind: str = "bpr") -> UIServiceAdapter:
         )
     else:
         try:
-            facade = _load_shared_facade(model_dir)
+            template = _load_shared_facade(model_dir)
+            facade = template.new_session() if isinstance(template, PretrainedServiceFacade) else copy(template)
         except Exception as exc:
             unavailable_reason = f"Could not load {display_name} bundle: {exc}"
 
@@ -151,7 +170,20 @@ def create_real_service(model_kind: str = "bpr") -> UIServiceAdapter:
         ),
         comparison_model_names=tuple(spec.display_name for spec in PRETRAINED_MODELS.values()),
         unavailable_reason=unavailable_reason,
+        benchmark_identity_provider=installed_benchmark_identities,
     )
+
+
+def installed_benchmark_identities():
+    from src.service.benchmark_audit import bundle_identity
+    assert_bundle_inventory_unchanged()
+    identities = {}
+    for kind, spec in PRETRAINED_MODELS.items():
+        try:
+            identities[spec.display_name] = bundle_identity(model_dir_for(kind))
+        except (OSError, ValueError, KeyError):
+            identities[spec.display_name] = {}
+    return identities
 
 
 def _load_pretrained_recommender(model_kind: str):
@@ -182,11 +214,16 @@ def _load_pretrained_comparison_service(
             continue
         try:
             models[display_name] = LegacyPretrainedComparisonAdapter(
-                _load_pretrained_recommender(model_kind)
+                _load_pretrained_recommender(model_kind), model_dir_for(model_kind)
             )
         except Exception as exc:
             errors[display_name] = (type(exc).__name__, str(exc))
-    return PretrainedComparisonService(models, model_errors=errors)
+    configured_timeout = os.getenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", "").strip()
+    try:
+        timeout = float(configured_timeout) if configured_timeout else None
+    except ValueError as exc:
+        raise ConfigurationError("RECSYS_COMPARISON_TIMEOUT_SECONDS must be a positive number.") from exc
+    return PretrainedComparisonService(models, model_errors=errors, model_timeout_seconds=timeout)
 
 
 @lru_cache(maxsize=1)

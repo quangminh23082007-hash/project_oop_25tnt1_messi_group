@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import hashlib
+import math
 from time import perf_counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from src.contracts.exceptions import (
     RecSysError,
     UnknownUserError,
 )
-from src.service.validators import validate_id, validate_top_k
+from src.service.validators import validate_id, validate_top_k, normalize_extra_seen
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ class PretrainedComparisonModel(Protocol):
     @property
     def model_name(self) -> str: ...
 
-    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool) -> Sequence[RecommendationResult]: ...
+    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool, extra_seen: Sequence[str] = ()) -> Sequence[RecommendationResult]: ...
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,14 @@ class PretrainedComparisonService:
         self,
         models: Mapping[str, PretrainedComparisonModel],
         model_errors: Optional[Mapping[str, tuple[str, str]]] = None,
+        *, model_timeout_seconds: Optional[float] = None,
     ) -> None:
+        if model_timeout_seconds is not None and (
+            isinstance(model_timeout_seconds, bool) or not isinstance(model_timeout_seconds, (int, float))
+            or not math.isfinite(model_timeout_seconds) or model_timeout_seconds <= 0
+        ):
+            raise InvalidParameterError("model_timeout_seconds must be positive and finite.")
+        self.model_timeout_seconds = model_timeout_seconds
         startup_started = perf_counter()
         if not isinstance(models, Mapping):
             raise ConfigurationError("models must map display names to loaded pretrained models.")
@@ -213,7 +221,9 @@ class PretrainedComparisonService:
         exclude_played: bool = True,
         genre_filter: Any = None,
         max_price: Optional[float] = None,
+        *, extra_seen: Sequence[str] = (),
     ) -> ComparisonResult:
+        snapshot = normalize_extra_seen(extra_seen)
         user_id = validate_id(raw_user_id, "raw_user_id")
         top_k = validate_top_k(top_k)
         if not isinstance(exclude_played, bool):
@@ -225,15 +235,18 @@ class PretrainedComparisonService:
         names = tuple(validate_id(name, "model name") for name in model_names)
         if len(set(names)) != len(names):
             raise InvalidParameterError("model_names must not contain duplicates.")
-        for name in names:
-            if name not in self._models and name not in self._model_errors:
-                raise ConfigurationError(f"Model '{name}' is not registered for pretrained comparison.")
 
         if self._reference_name is not None and user_id not in self._reference_users:
             raise UnknownUserError(f"User '{user_id}' is not present in the verified model mapping.")
 
         results: dict[str, ModelComparisonResult] = {}
         for name in names:
+            if name not in self._models and name not in self._model_errors:
+                results[name] = ModelComparisonResult(
+                    model_name=name, status="error", error_code="ConfigurationError",
+                    error_message=f"Model '{name}' is not registered for pretrained comparison.",
+                )
+                continue
             if name in self._model_errors:
                 error_code, error_message = self._model_errors[name]
                 results[name] = ModelComparisonResult(
@@ -251,9 +264,16 @@ class PretrainedComparisonService:
 
             model = self._models[name]
             try:
-                recommendations = model.recommend_games(
-                    user_id, top_k=top_k, exclude_played=exclude_played
-                )
+                arguments = dict(top_k=top_k, exclude_played=exclude_played)
+                if snapshot:
+                    arguments["extra_seen"] = snapshot
+                if self.model_timeout_seconds is None:
+                    recommendations = model.recommend_games(user_id, **arguments)
+                else:
+                    bounded = getattr(model, "recommend_with_timeout", None)
+                    if not callable(bounded):
+                        raise ConfigurationError("This model does not support isolated timeout execution.")
+                    recommendations = bounded(user_id, timeout=self.model_timeout_seconds, **arguments)
                 normalized = tuple(
                     RecommendationResult(
                         rank=row.rank, game_id=row.game_id, title=row.title,
@@ -267,6 +287,10 @@ class PretrainedComparisonService:
                     model_name=name, status="success", recommendations=normalized,
                     actual_model_name=model.model_name,
                 )
+            except TimeoutError as exc:
+                results[name] = ModelComparisonResult(
+                    model_name=name, status="error", error_code="ModelTimeoutError", error_message=str(exc),
+                )
             except RecSysError as exc:
                 results[name] = ModelComparisonResult(
                     model_name=name, status="error", error_code=type(exc).__name__,
@@ -278,7 +302,7 @@ class PretrainedComparisonService:
                     model_name=name, status="error", error_code="ModelExecutionError",
                     error_message=f"Model '{name}' failed during recommendation.",
                 )
-        return ComparisonResult(user_id=user_id, results=results)
+        return ComparisonResult(user_id=user_id, results=results, history_policy="train_plus_snapshot", extra_seen=snapshot)
 
 
 __all__ = ["PretrainedComparisonMetadata", "PretrainedComparisonModel", "PretrainedComparisonService"]

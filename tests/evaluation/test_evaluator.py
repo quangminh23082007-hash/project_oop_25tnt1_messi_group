@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 import benchmarks.run_benchmark as runner
-from conftest import FixedScoreModel, make_splits
+from tests.evaluation.helpers import FixedScoreModel, make_splits
 from src.contracts.dto import EvaluationResult, Interaction, ScoredItem
 from src.contracts.exceptions import (
     ColdStartError,

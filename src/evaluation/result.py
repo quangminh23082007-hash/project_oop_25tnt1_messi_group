@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -280,6 +281,13 @@ def save_results(
         "skipped_users": _csv_text(_SKIPPED_COLUMNS, skipped_rows),
         "run_config": config_text,
     }
+
+    # Bind the metadata to the exact summary bytes written alongside it.
+    metadata = json.loads(config_text)
+    if not isinstance(metadata.get("artifacts", {}), dict):
+        raise DataValidationError("run_config.artifacts must be an object.")
+    metadata["artifacts"] = {**metadata.get("artifacts", {}), "summary_sha256": hashlib.sha256(contents["summary"].encode("utf-8")).hexdigest()}
+    contents["run_config"] = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
 
     if isinstance(output_dir, str) and not output_dir.strip():
         raise InvalidParameterError("output_dir must not be empty.")

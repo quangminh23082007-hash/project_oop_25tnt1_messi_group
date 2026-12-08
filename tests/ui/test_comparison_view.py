@@ -101,6 +101,44 @@ def test_comparison_ui_keeps_successes_when_one_model_fails():
     assert sum(caption.value == "4 đề xuất" for caption in app.caption) == 2
 
 
+def test_comparison_results_survive_rerun_and_clear_when_input_changes():
+    app = AppTest.from_function(comparison_app).run()
+    app.multiselect(key="compare_models").set_value(["DemoBPRRecommender", "Broken"])
+    app.button(key="compare_submit").click().run()
+    assert len(app.subheader) == 3 and len(app.error) == 1
+    saved = app.session_state["compare_saved_result"]
+    app.run()
+    assert not app.exception and len(app.subheader) == 3 and len(app.error) == 1
+    assert app.session_state["compare_saved_result"] == saved
+    app.slider(key="compare_top_k").set_value(2).run()
+    assert len(app.subheader) == 1 and not app.error
+    assert "compare_saved_result" not in app.session_state
+
+
+def history_comparison_app():
+    import streamlit as st
+    from src.ui.bootstrap import create_demo_service
+    from src.ui.service_adapter import UIServiceAdapter
+    from src.ui.views.compare_view import render_compare_view
+    backend = create_demo_service()
+    backend.get_interaction_snapshot = lambda user: tuple(st.session_state.get("history", ()))
+    render_compare_view(UIServiceAdapter(backend, mode="demo", supports_catalog_filters=True))
+
+
+def test_comparison_results_invalidate_on_new_interaction():
+    app = AppTest.from_function(history_comparison_app).run()
+    app.button(key="compare_submit").click().run()
+    assert len(app.subheader) == 3
+    app.session_state["history"] = ["1091500"]
+    app.run()
+    assert not app.exception and len(app.subheader) == 1
+    app.button(key="compare_submit").click().run()
+    assert not app.exception and len(app.subheader) == 3
+    result = app.session_state["compare_saved_result"][1]
+    assert result.extra_seen == ("1091500",)
+    assert all(r.game_id != "1091500" for entry in result.results.values() for r in entry.recommendations)
+
+
 def test_comparison_ui_rejects_cold_start_with_one_message():
     app = AppTest.from_function(comparison_app).run()
     app.selectbox(key="compare_user_select").set_value("steam_user_cold")
@@ -169,3 +207,51 @@ def test_main_app_exposes_comparison_tab(monkeypatch):
     assert app.multiselect(key="compare_models").value == [
         "DemoBPRRecommender", "DemoPopularityRecommender",
     ]
+
+
+def recommendation_app():
+    import streamlit as st
+    from src.ui.bootstrap import get_service
+    from src.ui.views.recommend_view import render_recommend_view
+
+    service = get_service("demo")
+    original = service._service.recommend_games
+    def capture(**kwargs):
+        results = original(**kwargs)
+        st.session_state["prices"] = [r.price for r in results]
+        return results
+    service.recommend_games = capture
+    render_recommend_view(service)
+
+
+def test_single_recommendation_ui_free_only_and_unfiltered():
+    app = AppTest.from_function(recommendation_app).run()
+    app.checkbox[0].uncheck()
+    app.checkbox(key="rec_limit_price").check()
+    app.button[0].click().run()
+    assert not app.exception
+    assert app.session_state["prices"]
+    assert set(app.session_state["prices"]) == {0.0}
+    app.checkbox(key="rec_limit_price").uncheck()
+    app.button[0].click().run()
+    assert not app.exception
+    assert any(price > 0 for price in app.session_state["prices"])
+
+
+def session_app():
+    import streamlit as st
+    from src.ui.bootstrap import get_service
+    service = get_service("demo")
+    if st.button("Disable"):
+        service.allow_cold_start_fallback = False
+    st.write(service.allow_cold_start_fallback)
+
+
+def test_streamlit_sessions_keep_independent_fallback_on_rerun():
+    first = AppTest.from_function(session_app).run()
+    second = AppTest.from_function(session_app).run()
+    first.button[0].click().run()
+    second.run()
+    assert not first.exception and not second.exception
+    assert first.session_state["_session_services"]["demo"].allow_cold_start_fallback is False
+    assert second.session_state["_session_services"]["demo"].allow_cold_start_fallback is True

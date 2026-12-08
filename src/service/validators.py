@@ -313,3 +313,13 @@ def validate_evaluation_dataset(
             raise DataValidationError(
                 "evaluation and additional_seen datasets contain duplicate user-item pairs."
             )
+
+
+def normalize_extra_seen(values):
+    """Freeze raw-ID history once before any model executes."""
+    if isinstance(values, (str, bytes)):
+        raise InvalidParameterError("extra_seen must be a collection of raw game IDs.")
+    try:
+        return tuple(sorted({validate_id(value, "extra_seen item") for value in values}))
+    except TypeError as exc:
+        raise InvalidParameterError("extra_seen must be a collection of raw game IDs.") from exc

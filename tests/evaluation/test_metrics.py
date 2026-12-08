@@ -336,12 +336,10 @@ class ResultTests(unittest.TestCase):
                     2,
                 )
 
-            self.assertEqual(
-                json.loads(
-                    paths["run_config"].read_text(encoding="utf-8")
-                ),
-                {"seed": 42},
-            )
+            metadata = json.loads(paths["run_config"].read_text(encoding="utf-8"))
+            self.assertEqual(metadata["seed"], 42)
+            import hashlib
+            self.assertEqual(metadata["artifacts"]["summary_sha256"], hashlib.sha256(paths["summary"].read_bytes()).hexdigest())
 
     def test_overwrite_schema_and_nonfinite_config_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
