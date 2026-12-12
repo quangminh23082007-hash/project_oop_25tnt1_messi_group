@@ -16,6 +16,8 @@ class UIServiceAdapter:
         *,
         mode: str,
         supports_catalog_filters: bool,
+        supports_price_filter: Optional[bool] = None,
+        price_currency: Optional[str] = "USD",
         comparison_service_factory: Optional[Callable[[], Any]] = None,
         comparison_model_names: Sequence[str] = (),
         unavailable_reason: Optional[str] = None,
@@ -25,6 +27,10 @@ class UIServiceAdapter:
         self._service = service
         self.mode = mode
         self._supports_catalog_filters = supports_catalog_filters
+        self._supports_price_filter = (
+            supports_catalog_filters if supports_price_filter is None else supports_price_filter
+        )
+        self.price_currency = price_currency
         self._comparison_service_factory = comparison_service_factory
         self._comparison_model_names = tuple(comparison_model_names)
         self._comparison_service: Any = None
@@ -61,6 +67,10 @@ class UIServiceAdapter:
     @property
     def supports_catalog_filters(self) -> bool:
         return self._supports_catalog_filters
+
+    @property
+    def supports_price_filter(self) -> bool:
+        return self._supports_price_filter
 
     @property
     def supports_model_comparison(self) -> bool:

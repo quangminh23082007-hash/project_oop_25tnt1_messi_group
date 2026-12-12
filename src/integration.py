@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import logging
+import math
 import os
 from concurrent.futures import Future
 from copy import copy
@@ -24,6 +27,7 @@ from src.ui.service_adapter import UIServiceAdapter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_COMPARISON_TIMEOUT_SECONDS = 60.0
+logger = logging.getLogger(__name__)
 
 
 class LegacyPretrainedComparisonAdapter:
@@ -43,6 +47,8 @@ class LegacyPretrainedComparisonAdapter:
             and not seen.flags.writeable
         )
         self._model = copy(model) if owned_bundle else model
+        self._game_prices = getattr(model, "game_prices", {})
+        self.game_genres = getattr(model, "game_genres", {})
         if owned_bundle:
             self._model.allow_cold_start_fallback = False
         self._default_timeout_seconds = default_timeout_seconds if owned_bundle and bundle_path else None
@@ -68,10 +74,15 @@ class LegacyPretrainedComparisonAdapter:
     def model_name(self) -> str:
         return self._model.model_name
 
-    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool, extra_seen=()):
+    def recommend_games(self, raw_user_id: str, *, top_k: int, exclude_played: bool,
+                        extra_seen=(), genre_filter=None, max_price: Optional[float] = None):
         kwargs = dict(top_k=top_k, exclude_played=exclude_played)
         if extra_seen:
             kwargs["extra_seen"] = extra_seen
+        if genre_filter is not None:
+            kwargs["genre_filter"] = genre_filter
+        if max_price is not None:
+            kwargs["max_price"] = max_price
         if self._default_timeout_seconds is None:
             return self._recommend_checked(raw_user_id, **kwargs)
 
@@ -120,7 +131,10 @@ class LegacyPretrainedComparisonAdapter:
             raise ConfigurationError("Isolated execution requires a configured bundle path.")
         from src.service.comparison_worker import run_isolated
         self._check_bundle_signature()
-        rows = run_isolated(self._bundle_path, raw_user_id, timeout=timeout, **kwargs)
+        rows = run_isolated(
+            self._bundle_path, raw_user_id, timeout=timeout,
+            game_prices=self._game_prices, **kwargs,
+        )
         self._check_bundle_signature()
         return rows
 
@@ -172,9 +186,44 @@ def assert_bundle_inventory_unchanged() -> None:
 
 
 @lru_cache(maxsize=None)
+def _read_game_prices(path: Path) -> Mapping[str, float]:
+    def unique_entries(pairs):
+        entries = dict(pairs)
+        if len(entries) != len(pairs):
+            raise ValueError("Duplicate game IDs")
+        return entries
+
+    try:
+        with path.open(encoding="utf-8-sig") as source:
+            prices = json.load(source, object_pairs_hook=unique_entries)
+        if not isinstance(prices, dict):
+            raise ValueError("Expected a JSON object keyed by game ID")
+        for game_id, price in prices.items():
+            if not game_id or game_id != game_id.strip():
+                raise ValueError("Game IDs must be nonempty and have no surrounding whitespace")
+            if price is not None and (
+                type(price) not in (int, float) or not math.isfinite(price) or price < 0
+            ):
+                raise ValueError(f"Invalid price for game {game_id}")
+        return MappingProxyType({game_id: price for game_id, price in prices.items() if price is not None})
+    except FileNotFoundError:
+        return MappingProxyType({})
+    except (OSError, ValueError, OverflowError) as exc:
+        logger.warning("Ignoring invalid game price catalog at %s: %s", path, exc)
+        return MappingProxyType({})
+
+
+def _game_prices_for(bundle_dir: Path) -> Mapping[str, float]:
+    artifacts = bundle_dir.resolve().parent.parent.parent
+    return _read_game_prices(artifacts / "catalog" / "game_prices.json")
+
+
+@lru_cache(maxsize=None)
 def _cached_facade(folder: Path):
     """One loaded facade per configured bundle path for the process lifetime."""
-    return PretrainedServiceFacade.load(folder, allow_cold_start_fallback=True)
+    prices = _game_prices_for(folder)
+    price_options = {"game_prices": prices} if prices else {}
+    return PretrainedServiceFacade.load(folder, allow_cold_start_fallback=True, **price_options)
 
 
 def _load_shared_facade(folder: Path):
@@ -228,7 +277,9 @@ def create_real_service(model_kind: str = "bpr") -> UIServiceAdapter:
     return UIServiceAdapter(
         facade,
         mode=model_kind,
-        supports_catalog_filters=False,
+        supports_catalog_filters=bool(getattr(getattr(facade, "model", None), "game_genres", {})),
+        supports_price_filter=bool(_game_prices_for(model_dir)),
+        price_currency="USD",
         comparison_service_factory=lambda: _shared_pretrained_comparison_service(
             tuple(model_dir_for(kind).resolve() for kind in PRETRAINED_MODELS)
         ),
@@ -299,6 +350,7 @@ def _load_pretrained_comparison_service(
     return PretrainedComparisonService(
         models, model_errors=errors, model_timeout_seconds=timeout,
         expected_data_fingerprint=os.getenv("RECSYS_COMPARISON_DATA_FINGERPRINT", "").strip() or None,
+        game_prices=_game_prices_for(model_dir_for(next(iter(PRETRAINED_MODELS)))),
     )
 
 @lru_cache(maxsize=1)

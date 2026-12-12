@@ -20,7 +20,7 @@ def render_compare_view(service: UIRecommendationService) -> None:
     else:
         st.caption(
             "Các bundle chỉ được so sánh sau khi Service xác minh cùng dữ liệu, mapping và lịch sử tương tác. "
-            "Bundle cũ thiếu metadata genre/giá đã xác minh; điểm của các model có thể khác thang đo."
+            "Điểm của các model có thể khác thang đo."
         )
     st.caption("Loại game đã tương tác dùng lịch sử train và cùng một snapshot tương tác mới cho mọi model.")
     names = service.available_models
@@ -38,10 +38,13 @@ def render_compare_view(service: UIRecommendationService) -> None:
     exclude_played = st.checkbox("Loại game đã tương tác", value=True, key="compare_exclude")
     genre_filter = None
     max_price = None
+    price_currency = getattr(service, "price_currency", "USD")
     if service.supports_catalog_filters:
         selected_genres = st.multiselect("Thể loại", genre_options(service), key="compare_genres")
         genre_filter = selected_genres or None
-        if st.checkbox("Giới hạn giá (USD)", key="compare_limit_price"):
+    if getattr(service, "supports_price_filter", service.supports_catalog_filters):
+        currency_suffix = f" ({price_currency})" if price_currency else ""
+        if st.checkbox(f"Giới hạn giá{currency_suffix}", key="compare_limit_price"):
             max_price = st.number_input("Giá tối đa", min_value=0.0, value=50.0, key="compare_max_price")
 
     snapshot_provider = getattr(service, "get_interaction_snapshot", None)
@@ -93,4 +96,4 @@ def render_compare_view(service: UIRecommendationService) -> None:
                 if not entry.recommendations:
                     st.info("Không còn game phù hợp với điều kiện đã chọn.")
                 for recommendation in entry.recommendations:
-                    render_recommendation_card(recommendation)
+                    render_recommendation_card(recommendation, price_currency=price_currency)

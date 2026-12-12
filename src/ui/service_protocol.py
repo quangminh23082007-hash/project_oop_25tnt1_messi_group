@@ -23,6 +23,12 @@ class UIRecommendationService(Protocol):
     @property
     def supports_catalog_filters(self) -> bool: ...
 
+    @property
+    def supports_price_filter(self) -> bool: ...
+
+    @property
+    def price_currency(self) -> Optional[str]: ...
+
     def recommend_games(
         self,
         raw_user_id: str,

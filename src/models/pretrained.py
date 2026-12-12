@@ -3,9 +3,10 @@
 This does not fabricate a v1 training Dataset or claim v1 evaluation provenance.
 Load once at backend startup. The large encoder and GPU are not used here.
 """
+from dataclasses import replace
+import math
 from numbers import Integral, Real
 from types import MappingProxyType
-import math
 import numpy as np
 from src.contracts.dto import GameItem, RecommendationResult
 from src.contracts.exceptions import (ConfigurationError, DataValidationError,
@@ -16,7 +17,7 @@ from ._array.evaluation import top_k as top_k_indices
 
 class PretrainedRecommender:
     @classmethod
-    def load(cls, folder, *, allow_cold_start_fallback=True, catalog_lookup=None):
+    def load(cls, folder, *, allow_cold_start_fallback=True, catalog_lookup=None, game_prices=None):
         if not isinstance(allow_cold_start_fallback, bool):
             raise ConfigurationError("allow_cold_start_fallback must be boolean")
         if catalog_lookup is not None and not callable(catalog_lookup):
@@ -34,6 +35,17 @@ class PretrainedRecommender:
         obj.model_name = obj._model.source
         obj.allow_cold_start_fallback = allow_cold_start_fallback
         obj._catalog_lookup = catalog_lookup
+        game_genres = {}
+        if catalog_lookup is None:
+            for game_id in obj._items:
+                genres = obj._catalog.get(game_id, {}).get("genres")
+                if genres:
+                    game_genres[game_id] = tuple(dict.fromkeys(genre.strip() for genre in genres))
+        obj._game_genres = MappingProxyType(game_genres)
+        obj._game_prices = (
+            game_prices if isinstance(game_prices, MappingProxyType)
+            else MappingProxyType(dict(game_prices or {}))
+        )
         obj.provenance = {'protocol': 'legacy-kaggle-format-3',
                           'data_fingerprint': info['data_fingerprint'],
                           'data_config': info.get('data_config', {}),
@@ -80,6 +92,12 @@ class PretrainedRecommender:
                 raise DataValidationError(
                     f"catalog[{game_id!r}].categories must be a list of strings"
                 )
+            genres = row.get("genres")
+            if genres is not None and (
+                not isinstance(genres, list)
+                or any(not isinstance(genre, str) or not genre.strip() for genre in genres)
+            ):
+                raise DataValidationError(f"catalog[{game_id!r}].genres must be a list of nonblank strings")
 
         return catalog
 
@@ -88,6 +106,14 @@ class PretrainedRecommender:
         if not isinstance(value, str) or not value.strip():
             raise InvalidParameterError("Use a nonempty original source ID string")
         return value
+
+    @property
+    def game_prices(self):
+        return self._game_prices
+
+    @property
+    def game_genres(self):
+        return self._game_genres
 
     def _history(self, user):
         lo = np.searchsorted(self._seen[:, 0], user, side='left')
@@ -102,10 +128,12 @@ class PretrainedRecommender:
             game = self._catalog_lookup(gid)
             if not isinstance(game, GameItem) or game.item_id != gid:
                 raise DataValidationError("catalog_lookup must return the matching shared GameItem")
-            return game
+            return replace(game, price=self._game_prices[gid]) if gid in self._game_prices else game
         row = self._catalog.get(gid, {})
-        # Old bundles contain title/image/categories, not verified genres or prices.
-        return GameItem(item_id=gid, title=row.get('title') or gid)
+        return GameItem(
+            item_id=gid, title=row.get("title") or gid, genres=self._game_genres.get(gid, ()),
+            price=self._game_prices.get(gid),
+        )
 
     def get_catalog_metadata(self, raw_game_id):
         self.get_game_details(raw_game_id)

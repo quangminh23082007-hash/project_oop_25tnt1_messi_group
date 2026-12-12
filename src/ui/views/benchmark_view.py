@@ -146,13 +146,14 @@ def render_benchmark_view(service: UIRecommendationService) -> None:
         return
 
     left, right = st.columns(2, gap="large")
+    price_currency = getattr(service, "price_currency", "USD")
     with left:
         st.markdown("**Đề xuất cá nhân hóa**")
         personalized = service.recommend_games(raw_user_id=raw_user_id, top_k=5)
         if not personalized:
             st.info("Không có đề xuất cá nhân hóa.")
         for result in personalized:
-            render_recommendation_card(result)
+            render_recommendation_card(result, price_currency=price_currency)
 
     with right:
         st.markdown("**Đề xuất phổ biến (MostPop baseline)**")
@@ -167,4 +168,4 @@ def render_benchmark_view(service: UIRecommendationService) -> None:
         if not baseline:
             st.info("Không có đề xuất phổ biến.")
         for result in baseline:
-            render_recommendation_card(result)
+            render_recommendation_card(result, price_currency=price_currency)

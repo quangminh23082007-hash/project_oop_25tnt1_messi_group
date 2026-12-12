@@ -332,6 +332,7 @@ class PretrainedServiceFacade:
         allow_cold_start_fallback: bool = False,
         catalog_lookup: Optional[Callable[[str], GameItem]] = None,
         train_dataset: Optional[Any] = None,
+        game_prices: Optional[Mapping[str, float]] = None,
     ) -> "PretrainedServiceFacade":
         """Load a trained model bundle and return a PretrainedServiceFacade."""
         for module_name in (
@@ -344,10 +345,12 @@ class PretrainedServiceFacade:
                 mod = import_module(module_name)
                 rec_cls = getattr(mod, "PretrainedRecommender", None)
                 if rec_cls is not None and hasattr(rec_cls, "load"):
+                    price_options = {"game_prices": game_prices} if game_prices else {}
                     recommender = rec_cls.load(
                         folder,
                         allow_cold_start_fallback=allow_cold_start_fallback,
                         catalog_lookup=catalog_lookup,
+                        **price_options,
                     )
                     return cls(
                         recommender,
@@ -368,6 +371,7 @@ class PretrainedServiceFacade:
         allow_cold_start_fallback: bool = False,
         catalog_lookup: Optional[Callable[[str], GameItem]] = None,
         train_dataset: Optional[Any] = None,
+        game_prices: Optional[Mapping[str, float]] = None,
     ) -> "PretrainedServiceFacade":
         """Alias for PretrainedServiceFacade.load."""
         return cls.load(
@@ -375,6 +379,7 @@ class PretrainedServiceFacade:
             allow_cold_start_fallback=allow_cold_start_fallback,
             catalog_lookup=catalog_lookup,
             train_dataset=train_dataset,
+            game_prices=game_prices,
         )
 
     @property

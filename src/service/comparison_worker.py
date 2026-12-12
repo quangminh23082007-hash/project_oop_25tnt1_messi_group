@@ -9,8 +9,10 @@ from src.contracts.dto import RecommendationResult
 from src.contracts.exceptions import ConfigurationError
 
 
-def run_isolated(folder, raw_user_id, *, timeout, **kwargs):
+def run_isolated(folder, raw_user_id, *, timeout, game_prices=None, **kwargs):
     request = dict(folder=str(Path(folder).resolve()), raw_user_id=raw_user_id, kwargs=kwargs)
+    if game_prices:
+        request["game_prices"] = dict(game_prices)
     try:
         completed = subprocess.run(
             [sys.executable, "-m", "src.service.comparison_worker"],
@@ -31,7 +33,9 @@ def main():
     from src.models.pretrained import PretrainedRecommender
 
     request = json.load(sys.stdin)
-    model = PretrainedRecommender.load(request["folder"], allow_cold_start_fallback=False)
+    model = PretrainedRecommender.load(
+        request["folder"], allow_cold_start_fallback=False, game_prices=request.get("game_prices"),
+    )
     rows = model.recommend_games(request["raw_user_id"], **request["kwargs"])
     json.dump([asdict(row) for row in rows], sys.stdout, ensure_ascii=True)
 

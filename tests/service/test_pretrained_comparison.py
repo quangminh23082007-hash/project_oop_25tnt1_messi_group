@@ -49,6 +49,50 @@ def test_pretrained_comparison_runs_compatible_models_and_normalizes_names():
     assert service.startup_seconds >= max(service.validation_seconds.values())
 
 
+class GenreStubPretrained(StubPretrained):
+    def __init__(self, name, genre):
+        super().__init__(name)
+        self.game_genres = {"g1": (genre,)}
+
+    def recommend_games(self, user_id, *, top_k, exclude_played, genre_filter):
+        assert genre_filter == ("action",)
+        return super().recommend_games(user_id, top_k=top_k, exclude_played=exclude_played)
+
+
+@pytest.mark.parametrize("names", [("BPR", "TextBPR", "LightGCN"), ("TextBPR", "LightGCN", "BPR")])
+def test_genre_filter_isolates_model_without_genre_metadata(names):
+    service = PretrainedComparisonService({
+        "BPR": GenreStubPretrained("bpr", "Action"),
+        "TextBPR": StubPretrained("text_bpr"),
+        "LightGCN": GenreStubPretrained("lightgcn", "Action"),
+    })
+
+    result = service.compare_recommendations("u0", names, genre_filter="Action")
+
+    assert tuple(result.results) == names
+    missing_genres = result.results["TextBPR"]
+    assert (missing_genres.status, missing_genres.error_code) == ("error", "ConfigurationError")
+    assert "Genre filtering is unavailable" in missing_genres.error_message
+    for name in ("BPR", "LightGCN"):
+        assert result.results[name].status == "success"
+        assert [row.game_id for row in result.results[name].recommendations] == ["g1"]
+
+
+def test_genre_filter_reports_disagreement_after_excluding_unsupported_model():
+    service = PretrainedComparisonService({
+        "BPR": GenreStubPretrained("bpr", "Action"),
+        "TextBPR": StubPretrained("text_bpr"),
+        "LightGCN": GenreStubPretrained("lightgcn", "RPG"),
+    })
+
+    result = service.compare_recommendations("u0", service.available_models, genre_filter="Action")
+
+    assert all(entry.status == "error" for entry in result.results.values())
+    assert "Genre filtering is unavailable" in result.results["TextBPR"].error_message
+    for name in ("BPR", "LightGCN"):
+        assert "disagree on the games" in result.results[name].error_message
+
+
 def test_comparison_accepts_public_metadata_without_model_internals():
     class PublicModel:
         model_name = "public"

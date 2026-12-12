@@ -44,4 +44,4 @@ def render_game_catalog_view(service: UIRecommendationService) -> None:
     if submit:
         game = service.get_game_details(raw_game_id)
         st.markdown("**Thông tin game**")
-        render_game_card(game)
+        render_game_card(game, price_currency=getattr(service, "price_currency", "USD"))

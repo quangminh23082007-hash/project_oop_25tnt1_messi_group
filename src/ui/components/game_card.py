@@ -9,14 +9,17 @@ def _render_poster(game_id: str, title: str, genres: tuple[str, ...]) -> None:
     st.image(poster, use_container_width=True)
 
 
-def render_recommendation_card(result: RecommendationResult) -> None:
+def format_price(price: float | None, currency: str | None = "USD") -> str:
+    if price is None:
+        return "N/A"
+    if currency == "USD":
+        return f"${price:.2f}"
+    return f"{price:.2f} {currency}" if currency else f"{price:.2f}"
+
+
+def render_recommendation_card(result: RecommendationResult, *, price_currency: str | None = "USD") -> None:
     genres_str = ", ".join(result.genres) if result.genres else "N/A"
-    if result.price is None:
-        price_str = "Gia: N/A"
-    elif result.price == 0.0:
-        price_str = "Gia: Mien phi (Free)"
-    else:
-        price_str = f"Gia: ${result.price:.2f}"
+    price_str = f"Giá: {format_price(result.price, price_currency)}"
 
     col_img, col_info = st.columns([1, 2.5])
     with col_img:
@@ -39,14 +42,9 @@ def render_recommendation_card(result: RecommendationResult) -> None:
     st.markdown('<hr style="border-color: #2c3542; margin: 8px 0 16px 0;">', unsafe_allow_html=True)
 
 
-def render_game_card(game: GameItem) -> None:
+def render_game_card(game: GameItem, *, price_currency: str | None = "USD") -> None:
     genres_str = ", ".join(game.genres) if game.genres else "N/A"
-    if game.price is None:
-        price_str = "Gia: N/A"
-    elif game.price == 0.0:
-        price_str = "Gia: Mien phi (Free)"
-    else:
-        price_str = f"Gia: ${game.price:.2f}"
+    price_str = f"Giá: {format_price(game.price, price_currency)}"
 
     col_img, col_info = st.columns([1, 2.5])
     with col_img:

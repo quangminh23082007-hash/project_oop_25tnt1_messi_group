@@ -22,6 +22,7 @@ from src.contracts.exceptions import (
     RecSysError,
     UnknownUserError,
 )
+from src.service.filters import parse_filter_criteria
 from src.service.validators import validate_id, validate_top_k, normalize_extra_seen
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,7 @@ class PretrainedComparisonService:
         *,
         model_timeout_seconds: Optional[float] = None,
         expected_data_fingerprint: Optional[str] = None,
+        game_prices: Optional[Mapping[str, float]] = None,
     ) -> None:
         if model_timeout_seconds is not None and (
             isinstance(model_timeout_seconds, bool) or not isinstance(model_timeout_seconds, (int, float))
@@ -92,6 +94,10 @@ class PretrainedComparisonService:
         ):
             raise InvalidParameterError("model_timeout_seconds must be positive and finite.")
         self.model_timeout_seconds = model_timeout_seconds
+        self._game_prices = (
+            game_prices if isinstance(game_prices, MappingProxyType)
+            else MappingProxyType(dict(game_prices or {}))
+        )
         expected_fingerprint = (
             validate_id(expected_data_fingerprint, "expected_data_fingerprint")
             if expected_data_fingerprint is not None else None
@@ -157,6 +163,29 @@ class PretrainedComparisonService:
         return ("DataValidationError",
                 "Selected bundles have incompatible source data, mappings, or train history. "
                 "Use matching bundles or configure the expected data fingerprint.")
+
+    def _genre_candidates(
+        self, names: Sequence[str], genres: frozenset[str],
+    ) -> tuple[dict[str, frozenset[str]], dict[str, tuple[str, str]]]:
+        candidates = {}
+        errors = {}
+        for name in names:
+            try:
+                catalog = getattr(self._models[name], "game_genres", None)
+                if not catalog:
+                    errors[name] = (
+                        "ConfigurationError", f"Genre filtering is unavailable for pretrained model '{name}'.",
+                    )
+                    continue
+                item_ids = self._checked_metadata[name].item_ids
+                candidates[name] = frozenset(
+                    game_id for game_id, values in catalog.items()
+                    if game_id in item_ids and genres.intersection(genre.casefold() for genre in values)
+                )
+            except Exception:
+                logger.exception("Could not read genre catalog for model %r", name)
+                errors[name] = ("DataValidationError", f"Invalid genre catalog for pretrained model '{name}'.")
+        return candidates, errors
 
     @staticmethod
     def _digest_ids(values: Sequence[str]) -> bytes:
@@ -304,8 +333,10 @@ class PretrainedComparisonService:
         top_k = validate_top_k(top_k)
         if not isinstance(exclude_played, bool):
             raise InvalidParameterError("exclude_played must be a boolean.")
-        if genre_filter is not None or max_price is not None:
-            raise ConfigurationError("Genre and price filters are unavailable for legacy pretrained bundles.")
+        if max_price is not None and not self._game_prices:
+            raise ConfigurationError("Price filtering is unavailable without a shared price catalog.")
+        criteria = parse_filter_criteria(genre_filter, max_price)
+        price_limit = criteria.max_price
         if isinstance(model_names, (str, bytes)) or not isinstance(model_names, Sequence) or not model_names:
             raise InvalidParameterError("model_names must be a non-empty sequence of names.")
         names = tuple(validate_id(name, "model name") for name in model_names)
@@ -314,12 +345,25 @@ class PretrainedComparisonService:
 
         request_errors = {**self._model_errors, **self._compatibility_errors}
         eligible_names = tuple(name for name in names if name in self._checked_metadata)
+        candidates_by_model = {}
+        if criteria.genres is not None:
+            candidates_by_model, genre_errors = self._genre_candidates(eligible_names, criteria.genres)
+            request_errors.update(genre_errors)
+            eligible_names = tuple(candidates_by_model)
+
         conflicts = self._source_conflicts(eligible_names)
         shared_metadata = self._checked_metadata[eligible_names[0]] if eligible_names and not conflicts else None
         if shared_metadata is not None and user_id not in shared_metadata.users:
             raise UnknownUserError(f"User '{user_id}' is not present in the selected model mapping.")
 
+        genre_candidates = None
         shared_error = self._source_conflict_error() if conflicts else None
+        if candidates_by_model and shared_error is None:
+            candidate_sets = set(candidates_by_model.values())
+            if len(candidate_sets) == 1:
+                genre_candidates = next(iter(candidate_sets))
+            else:
+                shared_error = ("ConfigurationError", "Selected bundles disagree on the games matching these genres.")
         if shared_error is not None:
             request_errors.update(dict.fromkeys(eligible_names, shared_error))
 
@@ -349,6 +393,10 @@ class PretrainedComparisonService:
                 arguments = dict(top_k=top_k, exclude_played=exclude_played)
                 if snapshot:
                     arguments["extra_seen"] = snapshot
+                if criteria.genres is not None:
+                    arguments["genre_filter"] = tuple(sorted(criteria.genres))
+                if price_limit is not None:
+                    arguments["max_price"] = price_limit
                 if self.model_timeout_seconds is None:
                     recommendations = model.recommend_games(user_id, **arguments)
                 else:
@@ -374,6 +422,12 @@ class PretrainedComparisonService:
                             or not isinstance(row.predicted_score, Real)
                             or not math.isfinite(row.predicted_score)):
                         raise DataValidationError("Model returned invalid ranks, IDs, scores or excluded history.")
+                    if genre_candidates is not None and row.game_id not in genre_candidates:
+                        raise DataValidationError("Model returned a game outside the shared genre filter.")
+                    if price_limit is not None:
+                        catalog_price = self._game_prices.get(row.game_id)
+                        if catalog_price is None or catalog_price > price_limit or row.price != catalog_price:
+                            raise DataValidationError("Model returned a game outside the shared price filter.")
                     returned.add(row.game_id)
                 normalized = tuple(
                     RecommendationResult(

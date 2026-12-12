@@ -9,6 +9,8 @@ from src.ui.service_protocol import UIRecommendationService
 @handle_ui_error
 def render_recommend_view(service: UIRecommendationService) -> None:
     st.subheader("Đề xuất game")
+    price_currency = getattr(service, "price_currency", "USD")
+    currency_suffix = f" ({price_currency})" if price_currency else ""
 
     col_ctrl, col_results = st.columns([1, 2], gap="large")
 
@@ -28,6 +30,7 @@ def render_recommend_view(service: UIRecommendationService) -> None:
         exclude_played = st.checkbox("Loại bỏ game đã chơi", value=True)
 
         catalog_filters = service.supports_catalog_filters
+        price_filter = getattr(service, "supports_price_filter", catalog_filters)
         available_genres = genre_options(service) if catalog_filters else []
         selected_genre = st.selectbox(
             "Thể loại",
@@ -37,18 +40,16 @@ def render_recommend_view(service: UIRecommendationService) -> None:
         genre_filter = None if selected_genre == "Tất cả" else selected_genre
 
         enable_price_filter = st.checkbox(
-            "Giới hạn giá (USD)", key="rec_limit_price", disabled=not catalog_filters,
+            f"Giới hạn giá{currency_suffix}", key="rec_limit_price", disabled=not price_filter,
         )
         max_price_input = st.number_input(
-            "Giá tối đa (USD)",
+            f"Giá tối đa{currency_suffix}",
             min_value=0.0,
             value=0.0,
             step=5.0,
-            disabled=not catalog_filters,
+            disabled=not price_filter,
         )
-        max_price = max_price_input if catalog_filters and enable_price_filter else None
-        if not catalog_filters:
-            st.caption("Bundle pretrained chưa có metadata giá/thể loại đã xác minh nên hai bộ lọc này được tắt.")
+        max_price = max_price_input if price_filter and enable_price_filter else None
 
         submit = st.button("Lấy đề xuất", use_container_width=True, type="primary")
 
@@ -77,6 +78,6 @@ def render_recommend_view(service: UIRecommendationService) -> None:
 
             st.markdown(f"**{len(results)} đề xuất phù hợp**")
             for r in results:
-                render_recommendation_card(r)
+                render_recommendation_card(r, price_currency=price_currency)
         else:
             st.info("Nhập User ID và bấm 'Lấy đề xuất' để nhận danh sách game phù hợp.")

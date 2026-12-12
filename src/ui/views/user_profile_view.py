@@ -1,6 +1,7 @@
 import streamlit as st
 
 from src.ui.components.error_handler import handle_ui_error
+from src.ui.components.game_card import format_price
 from src.ui.data import user_id_options
 from src.ui.service_protocol import UIRecommendationService
 
@@ -34,6 +35,7 @@ def render_user_profile_view(service: UIRecommendationService) -> None:
             return
 
         st.markdown(f"**Tổng số game đã tương tác:** `{len(games)} game`")
+        price_currency = getattr(service, "price_currency", "USD")
         st.caption("Bao gồm cả đánh giá tích cực và tiêu cực.")
         st.dataframe(
             [
@@ -42,7 +44,7 @@ def render_user_profile_view(service: UIRecommendationService) -> None:
                     "Tên game": g.title,
                     "Thể loại": ", ".join(g.genres) or "N/A",
                     "Nhà phát triển": g.developer,
-                    "Giá": "Miễn phí" if g.price == 0.0 else (f"${g.price:.2f}" if g.price is not None else "N/A"),
+                    "Giá": format_price(g.price, price_currency),
                 }
                 for g in games
             ],

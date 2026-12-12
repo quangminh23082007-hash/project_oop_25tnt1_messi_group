@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +44,54 @@ def test_real_factory_wraps_pretrained_service(monkeypatch, tmp_path):
     assert service.supports_catalog_filters is False
     assert service.supports_model_comparison is True
     assert service.available_models == ("BPR", "TextBPR", "LightGCN")
+
+
+@pytest.mark.parametrize("timeout", ["off", "20"])
+def test_price_and_genre_filters_drive_single_and_multi_model_top_k(monkeypatch, tmp_path, timeout):
+    from tests.evaluation.helpers import make_legacy_fixture
+
+    bundles = make_legacy_fixture(tmp_path, include_lightgcn=True)["bundles"]
+    folders = {"bpr": bundles["bpr"], "text-bpr": bundles["text_bpr"], "lightgcn": bundles["lightgcn"]}
+    for folder in folders.values():
+        metadata_path = folder / "model_info.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata["catalog"]["g3"]["genres"] = ["Action"]
+        metadata["catalog"]["g4"]["categories"] = ["RPG"]
+        metadata["catalog"]["g5"]["genres"] = ["RPG"]
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    monkeypatch.setattr(integration, "model_dir_for", folders.__getitem__)
+    monkeypatch.setenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", timeout)
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+    (catalog_dir / "game_prices.json").write_text(
+        '{"g3": 49, "g4": null, "g5": 0, "unmapped": 1}', encoding="utf-8",
+    )
+
+    bpr = integration.create_real_service("bpr")
+    text_bpr = integration.create_real_service("text-bpr")
+    lightgcn = integration.create_real_service("lightgcn")
+    assert lightgcn.model_name == "lightgcn"
+    user = "fixture-user-0"
+    for service in (bpr, text_bpr, lightgcn):
+        assert service.supports_catalog_filters
+        assert service.supports_price_filter
+        assert service.price_currency == "USD"
+        assert service.get_game_details("g3").price == 49
+        assert service.get_game_details("g4").price is None
+        assert service.get_game_details("g4").genres == ()
+        assert service.get_available_genres() == ("Action", "RPG")
+        unfiltered = service.recommend_games(user, top_k=1)
+        assert [(row.game_id, row.price) for row in unfiltered] == [("g3", 49)]
+        filtered = service.recommend_games(user, top_k=1, genre_filter="rpg", max_price=0)
+        assert [(row.game_id, row.price) for row in filtered] == [("g5", 0)]
+
+    compared = bpr.compare_recommendations(
+        user, ["BPR", "TextBPR", "LightGCN"], top_k=1, genre_filter="rpg", max_price=0,
+    )
+    for entry in compared.results.values():
+        assert entry.status == "success", entry.error_message
+        assert [(row.game_id, row.price) for row in entry.recommendations] == [("g5", 0)]
+    assert compared.results["LightGCN"].actual_model_name == "lightgcn"
 
 
 def test_real_factory_isolates_sessions_and_reuses_inference_arrays(monkeypatch, tmp_path):
