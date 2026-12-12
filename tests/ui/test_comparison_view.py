@@ -69,6 +69,7 @@ def unavailable_primary_app():
         def recommend_games(self, user_id, *, top_k, exclude_played):
             return [RecommendationResult(
                 rank=1, game_id="g1", title="Game 1", genres=(), predicted_score=0.5,
+                model_name=self.model_name,
             )]
 
     backend = PretrainedComparisonService(

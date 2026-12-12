@@ -96,3 +96,75 @@ def test_isolated_worker_matches_in_process_inference(tmp_path):
     snapshot = (initial[0].game_id,) if initial else ()
     kwargs = dict(top_k=2, exclude_played=True, extra_seen=snapshot)
     assert run_isolated(folder, user, timeout=20, **kwargs) == model.recommend_games(user, **kwargs)
+
+
+
+def test_default_style_deadline_keeps_other_model_running_and_limits_busy_workers(monkeypatch, tmp_path):
+    from threading import Event
+    from types import MappingProxyType
+
+    import numpy as np
+
+    from src.contracts.dto import RecommendationResult
+    from src.models.pretrained import PretrainedRecommender
+
+    release = Event()
+    started = Event()
+    calls = []
+
+    def recommend(model, user, *, top_k, exclude_played):
+        if model.model_name == "slow":
+            calls.append(user)
+            started.set()
+            release.wait(timeout=5)
+        return [RecommendationResult(1, "g1", "Game 1", (), 1.0, model_name=model.model_name)]
+
+    monkeypatch.setattr(PretrainedRecommender, "recommend_games", recommend)
+
+    def adapter(name):
+        model = PretrainedRecommender()
+        model.model_name = name
+        model.provenance = {"data_fingerprint": "same"}
+        model._users = MappingProxyType({"u0": 0})
+        model._items = ("g0", "g1")
+        model._seen = np.array([[0, 0]], dtype=np.int64)
+        model._seen.flags.writeable = False
+        return LegacyPretrainedComparisonAdapter(model, tmp_path, default_timeout_seconds=0.25)
+
+    service = PretrainedComparisonService({"Slow": adapter("slow"), "Fast": adapter("fast")})
+    try:
+        for _ in range(2):
+            results = service.compare_recommendations("u0", ["Slow", "Fast"]).results
+            assert started.is_set()
+            assert results["Slow"].error_code == "ModelTimeoutError"
+            assert results["Fast"].status == "success"
+        assert calls == ["u0"]
+    finally:
+        release.set()
+
+
+
+def test_installed_comparison_with_format3_cpu_fixtures(monkeypatch, tmp_path):
+    import src.integration as integration
+
+    fixture = make_legacy_fixture(tmp_path)
+    folders = {
+        kind: fixture["bundles"][spec.folder] for kind, spec in integration.PRETRAINED_MODELS.items()
+    }
+    monkeypatch.setattr(integration, "model_dir_for", folders.__getitem__)
+    monkeypatch.delenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setenv("RECSYS_COMPARISON_DATA_FINGERPRINT", fixture["fingerprint"])
+    user = fixture["user_ids"][0]
+    session = integration.create_real_service("bpr")
+    names = ["BPR", "TextBPR"]
+    seen = {game.item_id for game in session.get_user_played_games(user)}
+    first = session.compare_recommendations(user, names, top_k=2)
+    assert all(entry.status == "success" and len(entry.recommendations) == 2 for entry in first.results.values())
+    new_seen = first.results["BPR"].recommendations[0].game_id
+    session.record_user_interaction(user, new_seen)
+    second = session.compare_recommendations(user, names, top_k=2)
+    for entry in second.results.values():
+        assert entry.status == "success" and len(entry.recommendations) == 2
+        assert not {row.game_id for row in entry.recommendations} & (seen | {new_seen})
+    another_session = integration.create_real_service("bpr")
+    assert another_session.get_interaction_snapshot(user) == ()

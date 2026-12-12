@@ -1,5 +1,12 @@
-import numpy as np
 import tracemalloc
+from dataclasses import replace
+from types import MappingProxyType
+
+import numpy as np
+import pytest
+
+from src.integration import LegacyPretrainedComparisonAdapter
+from src.models.pretrained import PretrainedRecommender
 
 from src.contracts.dto import RecommendationResult
 from src.service.pretrained_comparison import PretrainedComparisonMetadata, PretrainedComparisonService
@@ -78,13 +85,18 @@ def test_legacy_model_requires_explicit_boundary_adapter():
 
 
 def test_comparison_does_not_copy_interaction_history():
-    bpr = StubPretrained("bpr")
-    text = StubPretrained("text_bpr")
-    # Two roughly 8 MiB arrays; the comparator should hold only small digests.
     history = np.column_stack((np.arange(500_000, dtype=np.int64), np.zeros(500_000, dtype=np.int64)))
-    users = {str(index): index for index in range(500_000)}
-    bpr._users = text._users = users
-    bpr._seen = text._seen = history
+    history.flags.writeable = False
+    users = MappingProxyType({str(index): index for index in range(500_000)})
+
+    def loaded_adapter(name):
+        model = PretrainedRecommender()
+        model._users, model._items, model._seen = users, ("g0", "g1"), history
+        model.model_name = name
+        model.provenance = {"data_fingerprint": "same"}
+        return LegacyPretrainedComparisonAdapter(model)
+
+    bpr, text = loaded_adapter("bpr"), loaded_adapter("text_bpr")
     tracemalloc.start()
     before = tracemalloc.get_traced_memory()[0]
     comparison = PretrainedComparisonService({"BPR": bpr, "TextBPR": text})
@@ -98,6 +110,7 @@ def test_pretrained_comparison_isolates_missing_and_incompatible_models():
     service = PretrainedComparisonService(
         {"BPR": StubPretrained("bpr"), "Wrong": StubPretrained("wrong", fingerprint="other")},
         model_errors={"TextBPR": ("FileNotFoundError", "bundle is missing")},
+        expected_data_fingerprint="same",
     )
 
     result = service.compare_recommendations("u0", ["BPR", "TextBPR", "Wrong"])
@@ -135,3 +148,60 @@ def test_no_bundle_with_verifiable_metadata_never_returns_success():
 
     assert all(entry.status == "error" for entry in result.results.values())
     assert all(entry.error_code == "DataValidationError" for entry in result.results.values())
+
+
+
+@pytest.mark.parametrize("history", [[[0, 0]], []])
+def test_public_list_history_is_normalized_and_can_serve(history):
+    model = StubPretrained("bpr")
+    model._seen = history
+    result = PretrainedComparisonService({"BPR": model}).compare_recommendations("u0", ["BPR"])
+    assert result.results["BPR"].recommendations[0].game_id == "g1"
+
+
+def test_conflicting_sources_have_no_implicit_winner_and_do_not_block_single_selection():
+    old = StubPretrained("old", fingerprint="before", users=("old-user",))
+    new = StubPretrained("new", fingerprint="after")
+    for order in ({"Old": old, "New": new}, {"New": new, "Old": old}):
+        service = PretrainedComparisonService(order)
+        result = service.compare_recommendations("u0", ["Old", "New"])
+        assert all(row.error_code == "DataValidationError" for row in result.results.values())
+        assert set(service.configuration_errors) == {"Old", "New"}
+        assert service.compare_recommendations("u0", ["New"]).results["New"].status == "success"
+
+
+def test_pinning_source_still_requires_matching_history():
+    first = StubPretrained("first")
+    second = StubPretrained("second")
+    second._seen = np.array([[0, 1]], dtype=np.int64)
+    service = PretrainedComparisonService({"First": first, "Second": second},
+                                          expected_data_fingerprint="same")
+    result = service.compare_recommendations("u0", ["First", "Second"])
+    assert all(row.error_code == "DataValidationError" for row in result.results.values())
+
+
+@pytest.mark.parametrize("wrong_name", ["Popularity", ""])
+def test_result_with_wrong_execution_identity_is_isolated(wrong_name):
+    class WrongModel(StubPretrained):
+        def recommend_games(self, *args, **kwargs):
+            return [replace(super().recommend_games(*args, **kwargs)[0], model_name=wrong_name)]
+
+    service = PretrainedComparisonService({"Wrong": WrongModel("actual"), "Right": StubPretrained("right")})
+    results = service.compare_recommendations("u0", ["Wrong", "Right"]).results
+    assert results["Wrong"].error_code == "DataValidationError"
+    assert results["Right"].status == "success"
+
+
+def test_mutation_of_original_history_is_detected_after_inference():
+    class ChangesHistory(StubPretrained):
+        def recommend_games(self, *args, **kwargs):
+            self._seen[0, 1] = 1
+            return super().recommend_games(*args, **kwargs)
+
+    service = PretrainedComparisonService(
+        {"Changed": ChangesHistory("changed"), "Good": StubPretrained("good")}
+    )
+    results = service.compare_recommendations("u0", ["Changed", "Good"]).results
+    assert results["Changed"].error_code == "DataValidationError"
+    assert "changed after registration" in results["Changed"].error_message
+    assert results["Good"].status == "success"

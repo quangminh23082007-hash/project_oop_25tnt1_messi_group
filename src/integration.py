@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import Future
 from copy import copy
 from pathlib import Path
 from functools import lru_cache
-from threading import RLock
+from threading import Lock, RLock, Thread
+from time import monotonic
 from types import MappingProxyType
 from typing import Mapping, Optional
 
@@ -12,31 +14,53 @@ import numpy as np
 
 from src.contracts.exceptions import ConfigurationError
 from src.pretrained_catalog import PRETRAINED_MODELS, PretrainedModelSpec
+from src.service.backend_access import legacy_serving_fields
 from src.service.pretrained import PretrainedServiceFacade
-from src.service.pretrained_comparison import PretrainedComparisonMetadata, PretrainedComparisonService
+from src.service.pretrained_comparison import (
+    PretrainedComparisonMetadata, PretrainedComparisonService, _OwnedBundleMetadata,
+)
 from src.ui.service_adapter import UIServiceAdapter
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_COMPARISON_TIMEOUT_SECONDS = 60.0
 
 
 class LegacyPretrainedComparisonAdapter:
     """Translate the format-3 model internals once at the integration boundary."""
 
-    def __init__(self, model: object, bundle_path=None) -> None:
-        self._model = model
+    def __init__(
+        self, model: object, bundle_path=None, *, default_timeout_seconds=None, bundle_signature=None,
+    ) -> None:
+        from src.models.pretrained import PretrainedRecommender
+
+        users, items, seen = legacy_serving_fields(model)
+        owned_bundle = (
+            type(model) is PretrainedRecommender
+            and isinstance(users, MappingProxyType)
+            and isinstance(items, tuple)
+            and isinstance(seen, np.ndarray)
+            and not seen.flags.writeable
+        )
+        self._model = copy(model) if owned_bundle else model
+        if owned_bundle:
+            self._model.allow_cold_start_fallback = False
+        self._default_timeout_seconds = default_timeout_seconds if owned_bundle and bundle_path else None
+        self._inference_slot = Lock()
         self._bundle_path = Path(bundle_path).resolve() if bundle_path is not None else None
-        self._bundle_signature = _bundle_signature(self._bundle_path) if self._bundle_path is not None else None
-        users = getattr(model, "_users", None)
+        self._bundle_signature = bundle_signature
+        if self._bundle_signature is None and self._bundle_path is not None:
+            self._bundle_signature = _bundle_signature(self._bundle_path)
+        self._check_bundle_signature()
         provenance = getattr(model, "provenance", None)
-        seen = getattr(model, "_seen", None)
         if isinstance(seen, np.ndarray):
-            seen = seen.view()  # A tiny header, never a copy of the interaction history.
+            seen = seen.view()
             seen.flags.writeable = False
-        self.comparison_metadata = PretrainedComparisonMetadata(
+        metadata_type = _OwnedBundleMetadata if owned_bundle else PretrainedComparisonMetadata
+        self.comparison_metadata = metadata_type(
             provenance=MappingProxyType(provenance) if isinstance(provenance, dict) else provenance,
             users=MappingProxyType(users) if isinstance(users, dict) else users,
-            items=getattr(model, "_items", None),
+            items=items,
             seen=seen,
         )
 
@@ -48,17 +72,56 @@ class LegacyPretrainedComparisonAdapter:
         kwargs = dict(top_k=top_k, exclude_played=exclude_played)
         if extra_seen:
             kwargs["extra_seen"] = extra_seen
-        return self._model.recommend_games(raw_user_id, **kwargs)
+        if self._default_timeout_seconds is None:
+            return self._recommend_checked(raw_user_id, **kwargs)
+
+        timeout = self._default_timeout_seconds
+        deadline = monotonic() + timeout
+        if not self._inference_slot.acquire(timeout=timeout):
+            raise TimeoutError("Model is still processing another request.")
+        if monotonic() >= deadline:
+            self._inference_slot.release()
+            raise TimeoutError("Model is still processing another request.")
+
+        outcome = Future()
+
+        def infer():
+            try:
+                outcome.set_result(self._recommend_checked(raw_user_id, **kwargs))
+            except BaseException as exc:
+                outcome.set_exception(exc)
+            finally:
+                self._inference_slot.release()
+
+        # Retain the slot after a timeout until the underlying call finishes.
+        # This prevents subsequent requests from accumulating abandoned workers.
+        try:
+            Thread(target=infer, name="pretrained-comparison", daemon=True).start()
+        except BaseException:
+            self._inference_slot.release()
+            raise
+        try:
+            return outcome.result(timeout=max(0.0, deadline - monotonic()))
+        except TimeoutError as exc:
+            raise TimeoutError(f"Model did not respond within {timeout:g} seconds.") from exc
+
+    def _recommend_checked(self, raw_user_id, **kwargs):
+        self._check_bundle_signature()
+        rows = self._model.recommend_games(raw_user_id, **kwargs)
+        self._check_bundle_signature()
+        return rows
+
+    def _check_bundle_signature(self):
+        if self._bundle_path is not None and _bundle_signature(self._bundle_path) != self._bundle_signature:
+            raise ConfigurationError("Bundle changed since comparison was configured; restart the app.")
 
     def recommend_with_timeout(self, raw_user_id, *, timeout, **kwargs):
         if self._bundle_path is None:
             raise ConfigurationError("Isolated execution requires a configured bundle path.")
         from src.service.comparison_worker import run_isolated
-        if _bundle_signature(self._bundle_path) != self._bundle_signature:
-            raise ConfigurationError("Bundle changed before isolated inference; restart the app.")
+        self._check_bundle_signature()
         rows = run_isolated(self._bundle_path, raw_user_id, timeout=timeout, **kwargs)
-        if _bundle_signature(self._bundle_path) != self._bundle_signature:
-            raise ConfigurationError("Bundle changed during isolated inference; restart the app.")
+        self._check_bundle_signature()
         return rows
 
 
@@ -202,29 +265,40 @@ def _load_pretrained_comparison_service(
     preloaded_models: Optional[Mapping[str, object]] = None,
     model_errors: Optional[Mapping[str, tuple[str, str]]] = None,
 ) -> PretrainedComparisonService:
-    models = {
-        name: (model if isinstance(getattr(model, "comparison_metadata", None), PretrainedComparisonMetadata)
-               else LegacyPretrainedComparisonAdapter(model))
-        for name, model in (preloaded_models or {}).items()
-    }
+    configured_timeout = os.getenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", "").strip()
+    default_timeout = DEFAULT_COMPARISON_TIMEOUT_SECONDS if not configured_timeout else None
+    try:
+        timeout = float(configured_timeout) if configured_timeout.lower() not in ("", "off") else None
+    except ValueError as exc:
+        raise ConfigurationError("RECSYS_COMPARISON_TIMEOUT_SECONDS must be a positive number or 'off'.") from exc
+
+    models = {}
     errors = dict(model_errors or {})
+    for name, model in (preloaded_models or {}).items():
+        if name in errors:
+            raise ConfigurationError(f"Model '{name}' is both preloaded and marked as failed.")
+        try:
+            models[name] = (model if isinstance(getattr(model, "comparison_metadata", None), PretrainedComparisonMetadata)
+                            else LegacyPretrainedComparisonAdapter(model))
+        except Exception as exc:
+            errors[name] = (type(exc).__name__, str(exc) or type(exc).__name__)
     for model_kind, spec in PRETRAINED_MODELS.items():
         display_name = spec.display_name
         if display_name in models or display_name in errors:
             continue
         try:
+            model = _load_pretrained_recommender(model_kind)
+            folder = model_dir_for(model_kind).resolve()
             models[display_name] = LegacyPretrainedComparisonAdapter(
-                _load_pretrained_recommender(model_kind), model_dir_for(model_kind)
+                model, folder, default_timeout_seconds=default_timeout,
+                bundle_signature=_loaded_signatures.get(folder),
             )
         except Exception as exc:
-            errors[display_name] = (type(exc).__name__, str(exc))
-    configured_timeout = os.getenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", "").strip()
-    try:
-        timeout = float(configured_timeout) if configured_timeout else None
-    except ValueError as exc:
-        raise ConfigurationError("RECSYS_COMPARISON_TIMEOUT_SECONDS must be a positive number.") from exc
-    return PretrainedComparisonService(models, model_errors=errors, model_timeout_seconds=timeout)
-
+            errors[display_name] = (type(exc).__name__, str(exc) or type(exc).__name__)
+    return PretrainedComparisonService(
+        models, model_errors=errors, model_timeout_seconds=timeout,
+        expected_data_fingerprint=os.getenv("RECSYS_COMPARISON_DATA_FINGERPRINT", "").strip() or None,
+    )
 
 @lru_cache(maxsize=1)
 def _shared_pretrained_comparison_service(bundle_paths: tuple[Path, ...]) -> PretrainedComparisonService:

@@ -207,16 +207,8 @@ class RecommendationService:
 
     @staticmethod
     def _invalidate_model(model: BaseRecommender) -> None:
-        """Ensure a failed fit cannot leave a model looking usable."""
-        for attr, value in (
-            ("_is_fitted", False),
-            ("_num_users", 0),
-            ("_num_items", 0),
-            ("_mapping_fingerprint", None),
-            ("_train_fingerprint", None),
-        ):
-            if hasattr(model, attr):
-                setattr(model, attr, value)
+        from src.service.backend_access import invalidate_fitted_model
+        invalidate_fitted_model(model)
 
     def _user_idx(self, raw_user_id: str) -> int:
         mapper = self._train_dataset.user_mapper

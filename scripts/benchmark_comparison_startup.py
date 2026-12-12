@@ -76,7 +76,7 @@ def main() -> int:
 
     current_rss = _rss_bytes()
     peak_rss = max(peak_rss, current_rss)
-    errors = {**comparison._model_errors, **comparison._compatibility_errors}
+    errors = comparison.configuration_errors
     print(json.dumps({
         "elapsed_seconds": round(time.perf_counter() - started, 3),
         "comparison_startup_seconds": round(comparison.startup_seconds, 3),
