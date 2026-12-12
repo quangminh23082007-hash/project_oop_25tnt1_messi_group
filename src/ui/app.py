@@ -19,11 +19,11 @@ def main() -> None:
     )
     load_clean_css()
 
-    st.title("HỆ THỐNG ĐỀ XUẤT GAME")
+    st.title("Hệ thống đề xuất game")
     st.caption("Lớp 25TNT1 - Nhóm Messi")
 
     mode_labels = {"demo": "Demo", **{
-        kind: f"Benchmark Kaggle - {spec.display_name}"
+        kind: f"Benchmark Kaggle · {spec.display_name}"
         for kind, spec in PRETRAINED_MODELS.items()
     }}
     try:
@@ -68,7 +68,7 @@ def main() -> None:
             else:
                 st.warning(f"{message} Bundle đã chọn chưa tải được.")
 
-    st.caption(f"Nguồn hiện tại: {mode_labels[service_mode]} · Model: {service.model_name}")
+    st.caption(f"Demo · {service.model_name}" if service_mode == "demo" else mode_labels[service_mode])
 
     if not service.is_ready:
         st.warning(
@@ -77,10 +77,10 @@ def main() -> None:
         )
 
     tab_rec, tab_prof, tab_cat, tab_bench, tab_compare = st.tabs([
-        "Đề xuất Game",
-        "Hồ sơ Người chơi",
-        "Danh mục Catalog",
-        "Quản lý & Đối chuẩn",
+        "Đề xuất",
+        "Hồ sơ",
+        "Danh mục",
+        "Đối chuẩn",
         "So sánh model",
     ])
 

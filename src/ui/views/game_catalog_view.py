@@ -8,7 +8,7 @@ from src.ui.service_protocol import UIRecommendationService
 
 @handle_ui_error
 def render_game_catalog_view(service: UIRecommendationService) -> None:
-    st.subheader("Tra cứu game catalog")
+    st.subheader("Tra cứu game")
 
     col_input, col_btn = st.columns([3, 1])
     with col_input:
