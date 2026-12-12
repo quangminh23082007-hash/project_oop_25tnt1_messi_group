@@ -30,7 +30,18 @@ from src.data.dataset import InteractionDataset  # noqa: E402
 from src.data.entities import GameItem  # noqa: E402
 from src.data.ingest import build_parquet_from_raw, find_dataset_dir, pick_output_dir  # noqa: E402
 from src.data.loader import ParquetDataLoader  # noqa: E402
-from src.data.pipeline import DataPipeline, SplitConfig  # noqa: E402
+from src.data.pipeline import DEDUP_STRATEGIES, DataPipeline, SplitConfig  # noqa: E402
+from src.data.review_quality import ReviewQualityConfig, ReviewQualityFilter  # noqa: E402
+
+
+def _resolve_quality_preset(preset: Optional[str]) -> Optional[ReviewQualityConfig]:
+    if not preset or preset == "off":
+        return None
+    if preset == "standard":
+        return ReviewQualityConfig.standard()
+    if preset == "strict":
+        return ReviewQualityConfig.strict()
+    raise ValueError(f"Preset review_quality không hợp lệ: {preset!r}")
 
 
 def main(
@@ -43,6 +54,8 @@ def main(
     split_config: Optional[SplitConfig] = None,
     export_dir: Optional[Path] = None,
     price_currency: str = "unspecified",
+    review_quality: Optional[str] = None,
+    dedup_strategy: str = "first",
     **build_options: object,
 ) -> DatasetSplits:
     """
@@ -58,6 +71,8 @@ def main(
     target_dir = Path(data_dir) if data_dir else find_dataset_dir()
     games_path = target_dir / "games.parquet"
     interactions_path = target_dir / "interactions.parquet"
+    quality_config = _resolve_quality_preset(review_quality)
+    review_filter = ReviewQualityFilter(quality_config) if quality_config is not None else None
 
     if rebuild or not (games_path.is_file() and interactions_path.is_file()):
         out_dir = pick_output_dir(Path(data_dir) if data_dir else None, output_dir)
@@ -65,7 +80,12 @@ def main(
             print("Rebuild: tạo lại Parquet từ dữ liệu gốc...")
         else:
             print(f"Chưa có file Parquet tại {target_dir} -> tạo từ dữ liệu gốc...")
-        build_parquet_from_raw(out_dir, raw_dir=raw_dir, **build_options)  # type: ignore[arg-type]
+        build_parquet_from_raw(
+            out_dir,
+            raw_dir=raw_dir,
+            review_filter=review_filter,
+            **build_options,  # type: ignore[arg-type]
+        )
         target_dir = out_dir
         games_path = target_dir / "games.parquet"
         interactions_path = target_dir / "interactions.parquet"
@@ -74,7 +94,11 @@ def main(
     if not games_path.is_file() or not interactions_path.is_file():
         raise FileNotFoundError(f"Không tìm thấy file parquet tại {target_dir}")
 
-    pipeline = DataPipeline(price_currency=price_currency)
+    pipeline = DataPipeline(
+        price_currency=price_currency,
+        review_filter=review_filter,
+        dedup_strategy=dedup_strategy,
+    )
     splits = pipeline.prepare(
         str(games_path),
         str(interactions_path),
@@ -140,6 +164,18 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--export-dir", type=Path, help="Ghi bộ artifact review của contract vào thư mục này")
     parser.add_argument("--price-currency", default="unspecified", help="Đơn vị tiền tệ của price, ghi vào report")
+    parser.add_argument(
+        "--review-quality",
+        choices=("off", "standard", "strict"),
+        default="off",
+        help="Chế độ lọc chất lượng review text (mặc định: off)",
+    )
+    parser.add_argument(
+        "--dedup-strategy",
+        choices=DEDUP_STRATEGIES,
+        default="first",
+        help="Chiến lược chọn bản ghi khi trùng cặp (user, game)",
+    )
     args, _ = parser.parse_known_args(argv)
     return args
 
@@ -160,6 +196,8 @@ if __name__ == "__main__":
         ),
         export_dir=arguments.export_dir,
         price_currency=arguments.price_currency,
+        review_quality=arguments.review_quality,
+        dedup_strategy=arguments.dedup_strategy,
         min_reviews_per_game=arguments.min_reviews_per_game,
         min_interactions_per_user=arguments.min_interactions_per_user,
     )

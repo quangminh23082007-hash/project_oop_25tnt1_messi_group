@@ -21,9 +21,10 @@ import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+import pyarrow.parquet as pq
 
 from src.contracts.dto import DatasetSplits
 from src.contracts.exceptions import (
@@ -34,9 +35,16 @@ from src.contracts.exceptions import (
 )
 from src.data.dataset import Catalog, IdMapper, InteractionDataset
 from src.data.loader import ParquetDataLoader
+from src.data.review_quality import (
+    ReviewQualityConfig,
+    ReviewQualityFilter,
+    ReviewQualityStats,
+    resolve_review_filter,
+)
 
 MIN_INTERACTIONS_TO_SPLIT = 3
 SPLIT_NAMES = ("train", "validation", "test")
+DEDUP_STRATEGIES = ("first", "latest", "prefer_text", "best_review")
 
 
 @dataclass(frozen=True)
@@ -87,10 +95,18 @@ class DataPipeline:
         *,
         price_currency: str = "unspecified",
         user_id_source: str = "display_name",
+        review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
+        dedup_strategy: str = "first",
     ) -> None:
+        if dedup_strategy not in DEDUP_STRATEGIES:
+            raise InvalidParameterError(
+                f"dedup_strategy phải là một trong {DEDUP_STRATEGIES}, nhận {dedup_strategy!r}."
+            )
         self._loader = loader if loader is not None else ParquetDataLoader()
         self._price_currency = price_currency
         self._user_id_source = user_id_source
+        self._review_filter = resolve_review_filter(review_filter)
+        self._dedup_strategy = dedup_strategy
 
     # ------------------------------------------------------------------ prepare
 
@@ -101,8 +117,17 @@ class DataPipeline:
         *,
         reviews_path: Optional[str] = None,
         split_config: Optional[SplitConfig] = None,
+        review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
+        dedup_strategy: Optional[str] = None,
     ) -> DatasetSplits:
         config = split_config if split_config is not None else SplitConfig()
+        active_filter = resolve_review_filter(review_filter) if review_filter is not None else self._review_filter
+        active_dedup = self._dedup_strategy if dedup_strategy is None else dedup_strategy
+        if active_dedup not in DEDUP_STRATEGIES:
+            raise InvalidParameterError(
+                f"dedup_strategy phải là một trong {DEDUP_STRATEGIES}, nhận {active_dedup!r}."
+            )
+
         games, game_stats = self._loader.load_catalog(str(games_path))
         records = self._loader.load_interactions(str(interactions_path))
         load_stats = dict(self._loader.load_stats)
@@ -110,7 +135,12 @@ class DataPipeline:
         external: Dict[Tuple[str, str], str] = {}
         external_stats: Dict[str, int] = {}
         if reviews_path:
-            external, external_stats = self._loader.load_review_texts(str(reviews_path))
+            if active_filter is not None:
+                external, external_stats = self._loader.load_review_texts(
+                    str(reviews_path), review_filter=active_filter
+                )
+            else:
+                external, external_stats = self._loader.load_review_texts(str(reviews_path))
 
         # --- mảng theo mã thô (mã tăng dần = id thô tăng dần, nên thứ tự xác định)
         user_raw = sorted({r.user_id for r in records})
@@ -132,10 +162,41 @@ class DataPipeline:
                     text_from_file += 1
         rows_with_text_before_dedup = sum(1 for t in texts if t is not None)
 
-        # --- dedup: giữ dòng đầu tiên theo thứ tự đầu vào (argsort ổn định)
+        quality_stats: Optional[ReviewQualityStats] = None
+        text_scores = np.full(n_rows, -1.0, dtype=np.float64)
+        needs_interaction_signals = (
+            active_filter is not None
+            and (active_filter.config.min_playtime > 0.0 or active_filter.config.min_helpfulness > 0.0)
+        ) or active_dedup == "best_review"
+        interaction_signals: Dict[Tuple[str, str], Tuple[Optional[float], Optional[float]]] = {}
+        if needs_interaction_signals and texts and any(t is not None for t in texts):
+            interaction_signals = self._load_interaction_signals(Path(interactions_path))
+
+        if active_filter is not None and any(t is not None for t in texts):
+            quality_stats = ReviewQualityStats()
+            for pos, (record, raw_text) in enumerate(zip(records, texts)):
+                if raw_text is None:
+                    continue
+                pt, hf = interaction_signals.get((record.user_id, record.item_id), (None, None))
+                decision = active_filter.evaluate(raw_text, playtime=pt, helpfulness=hf)
+                quality_stats.record(decision)
+                texts[pos] = decision.text
+                if decision.accepted:
+                    text_scores[pos] = decision.quality_score
+        elif active_dedup == "best_review":
+            scorer = ReviewQualityFilter()
+            for pos, (record, raw_text) in enumerate(zip(records, texts)):
+                if raw_text is None:
+                    continue
+                pt, hf = interaction_signals.get((record.user_id, record.item_id), (None, None))
+                decision = scorer.evaluate(raw_text, playtime=pt, helpfulness=hf)
+                if decision.accepted:
+                    text_scores[pos] = decision.quality_score
+
+        # --- dedup theo (user, item)
         stride = max(len(item_raw), 1)
         keys = u_arr * stride + i_arr
-        order = np.argsort(keys, kind="stable")
+        order = self._dedup_order(keys, stamp, texts, text_scores, active_dedup)
         sorted_keys = keys[order]
         is_first = np.ones(n_rows, dtype=bool)
         is_first[1:] = sorted_keys[1:] != sorted_keys[:-1]
@@ -241,12 +302,76 @@ class DataPipeline:
                 len({int(i) for i, t in zip(i_arr[train_rows].tolist(), text_array[train_rows].tolist()) if t is not None})
             ),
             interactions_path=Path(interactions_path),
+            dedup_strategy=active_dedup,
+            quality_stats=quality_stats,
         )
         return DatasetSplits(
             train=datasets["train"], validation=datasets["validation"], test=datasets["test"], report=report
         )
 
     # ----------------------------------------------------------------- nội bộ
+
+    @staticmethod
+    def _load_interaction_signals(
+        interactions_path: Path,
+    ) -> Dict[Tuple[str, str], Tuple[Optional[float], Optional[float]]]:
+        """Đọc playtime và helpfulness từ interactions.parquet nếu có (phục vụ lọc review)."""
+        if interactions_path.suffix.lower() != ".parquet" or not interactions_path.is_file():
+            return {}
+        try:
+            pq_file = pq.ParquetFile(interactions_path)
+            names = set(pq_file.schema.names)
+        except Exception:
+            return {}
+        user_col = "user_id" if "user_id" in names else ("user" if "user" in names else None)
+        item_col = "item_id" if "item_id" in names else ("game_id" if "game_id" in names else None)
+        if not user_col or not item_col or ("playtime" not in names and "helpfulness" not in names):
+            return {}
+        cols = [user_col, item_col]
+        if "playtime" in names:
+            cols.append("playtime")
+        if "helpfulness" in names:
+            cols.append("helpfulness")
+        signals: Dict[Tuple[str, str], Tuple[Optional[float], Optional[float]]] = {}
+        for batch in pq_file.iter_batches(batch_size=500_000, columns=cols):
+            payload = {name: batch[name].to_pylist() for name in cols}
+            users = payload[user_col]
+            items = payload[item_col]
+            pts = payload.get("playtime")
+            hfs = payload.get("helpfulness")
+            for idx, (u, i) in enumerate(zip(users, items)):
+                if u is None or i is None:
+                    continue
+                key = (str(u).strip(), str(i).strip())
+                if not key[0] or not key[1]:
+                    continue
+                pt = float(pts[idx]) if pts is not None and pts[idx] is not None else None
+                hf = float(hfs[idx]) if hfs is not None and hfs[idx] is not None else None
+                prev = signals.get(key)
+                rank = (-1.0 if pt is None else pt, -1.0 if hf is None else hf)
+                prev_rank = (-1.0 if prev is None or prev[0] is None else prev[0], -1.0 if prev is None or prev[1] is None else prev[1])
+                if prev is None or rank > prev_rank:
+                    signals[key] = (pt, hf)
+        return signals
+
+    @staticmethod
+    def _dedup_order(
+        keys: np.ndarray,
+        stamp: np.ndarray,
+        texts: List[Optional[str]],
+        text_scores: np.ndarray,
+        strategy: str,
+    ) -> np.ndarray:
+        if strategy == "first":
+            return np.argsort(keys, kind="stable")
+        n_rows = len(keys)
+        row_idx = np.arange(n_rows, dtype=np.int64)
+        if strategy == "latest":
+            return np.lexsort((row_idx, -stamp, keys))
+        has_text = np.fromiter((0 if t is not None else 1 for t in texts), dtype=np.int8, count=n_rows)
+        if strategy == "prefer_text":
+            return np.lexsort((row_idx, has_text, keys))
+        return np.lexsort((row_idx, -stamp, -text_scores, has_text, keys))
 
     @staticmethod
     def _assign_splits(user_codes: np.ndarray, stamps: np.ndarray, num_users: int, config: SplitConfig) -> np.ndarray:
@@ -296,6 +421,8 @@ class DataPipeline:
         games_in_catalog: int,
         item_has_text_train: int,
         interactions_path: Path,
+        dedup_strategy: str = "first",
+        quality_stats: Optional[ReviewQualityStats] = None,
     ) -> Dict[str, Any]:
         n_pairs, duplicate_rows, conflicting_pairs = n_rows_pairs
         text_before_dedup, text_after_dedup, lost_to_mapping = text_counts
@@ -340,6 +467,7 @@ class DataPipeline:
                 "kept_after_cleaning": load_stats.get("rows_kept", 0),
                 "duplicate_rows_dropped": duplicate_rows,
                 "duplicate_pairs_with_conflicting_label": conflicting_pairs,
+                "dedup_strategy": dedup_strategy,
                 "unique_user_item_pairs": n_pairs,
                 "ingest_report": ingest_report,
             },
@@ -371,6 +499,7 @@ class DataPipeline:
                 "rows_with_text_in_source": load_stats.get("rows_with_text", 0),
                 "rows_with_text_from_reviews_path": text_from_file,
                 "reviews_path_stats": external_stats or None,
+                "quality_filter_stats": quality_stats.to_dict() if quality_stats is not None else None,
                 "pairs_with_text_after_dedup": text_after_dedup,
                 "pairs_missing_or_blank_text": n_pairs - text_after_dedup,
                 "text_dropped_by_dedup": text_before_dedup - text_after_dedup,

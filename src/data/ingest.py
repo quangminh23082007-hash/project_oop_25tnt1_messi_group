@@ -7,7 +7,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -17,6 +17,12 @@ import pyarrow.parquet as pq
 from src.contracts.exceptions import DataValidationError, EmptyDatasetError
 from src.data.entities import GameItem, GameStats
 from src.data.loader import read_game_catalog, read_games_json
+from src.data.review_quality import (
+    ReviewQualityConfig,
+    ReviewQualityFilter,
+    ReviewQualityStats,
+    resolve_review_filter,
+)
 
 csv.field_size_limit(min(2**31 - 1, 2_147_483_647))
 
@@ -210,6 +216,7 @@ def build_parquet_from_raw(
     min_interactions_per_user: int = 1,
     only_games_with_reviews: bool = True,
     include_reviews: bool = True,
+    review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
     chunksize: int = 200_000,
     verbose: bool = True,
 ) -> Tuple[Path, Path]:
@@ -225,6 +232,8 @@ def build_parquet_from_raw(
     Ghi file tạm rồi đổi tên khi xong.
     """
     log = print if verbose else (lambda *args, **kwargs: None)
+    active_filter = resolve_review_filter(review_filter)
+    quality_stats = ReviewQualityStats() if active_filter is not None else None
 
     if games_json is None or reviews_dir is None:
         found_games, found_reviews = find_raw_data(raw_dir)
@@ -335,10 +344,31 @@ def build_parquet_from_raw(
                     if chunk.empty:
                         continue
 
+                    has_playtime = "playtime" in columns
+                    has_helpfulness = "helpfulness" in columns
+                    playtimes = _numeric(chunk[columns["playtime"]]) if has_playtime else pd.Series(
+                        0.0, index=chunk.index, dtype="float64"
+                    )
+                    helpfulness = (
+                        _numeric(chunk[columns["helpfulness"]])
+                        if has_helpfulness
+                        else pd.Series(0.0, index=chunk.index, dtype="float64")
+                    )
+
                     if include_reviews and "review" in columns:
                         raw_texts = chunk[columns["review"]].tolist()
-                        # Giữ nguyên nội dung; thiếu hoặc chỉ khoảng trắng thì null.
-                        texts: List[Optional[str]] = [t if t.strip() else None for t in raw_texts]
+                        if active_filter is None:
+                            # Giữ nguyên nội dung; thiếu hoặc chỉ khoảng trắng thì null.
+                            texts: List[Optional[str]] = [t if t.strip() else None for t in raw_texts]
+                        else:
+                            texts = []
+                            pt_list = playtimes.tolist() if has_playtime else [None] * len(raw_texts)
+                            hf_list = helpfulness.tolist() if has_helpfulness else [None] * len(raw_texts)
+                            for raw_text, pt, hf in zip(raw_texts, pt_list, hf_list):
+                                decision = active_filter.evaluate(raw_text, playtime=pt, helpfulness=hf)
+                                if quality_stats is not None:
+                                    quality_stats.record(decision)
+                                texts.append(decision.text)
                     else:
                         texts = [None] * len(chunk)
                     review_count += sum(1 for t in texts if t is not None)
@@ -360,10 +390,8 @@ def build_parquet_from_raw(
                             "user_id": users,
                             "game_id": item_id,
                             "recommended": recommend_text == _RECOMMENDED,
-                            "playtime": _numeric(chunk[columns["playtime"]]) if "playtime" in columns else 0.0,
-                            "helpfulness": (
-                                _numeric(chunk[columns["helpfulness"]]) if "helpfulness" in columns else 0.0
-                            ),
+                            "playtime": playtimes,
+                            "helpfulness": helpfulness,
                             "timestamp": timestamps,
                         }
                     )
@@ -428,22 +456,25 @@ def build_parquet_from_raw(
         os.replace(temporary(games_path), games_path)
         if include_reviews:
             os.replace(temporary(reviews_path), reviews_path)
+        report_payload = {
+            "rows_read": rows_read,
+            "rows_skipped_missing_user": rows_missing_user,
+            "rows_skipped_bad_recommend": bad_recommend,
+            "rows_written": total_rows,
+            "rows_with_text": review_count,
+            "rows_with_invalid_timestamp": invalid_timestamps,
+            "files_skipped_on_error": skipped,
+            "files_processed": len(files),
+            "min_reviews_per_game": min_reviews_per_game,
+            "min_interactions_per_user": min_interactions_per_user,
+            "timestamp_unit": "milliseconds_utc",
+            "user_id_source": "display_name",
+        }
+        if quality_stats is not None:
+            report_payload["review_quality"] = quality_stats.to_dict()
         report_path.write_text(
             json.dumps(
-                {
-                    "rows_read": rows_read,
-                    "rows_skipped_missing_user": rows_missing_user,
-                    "rows_skipped_bad_recommend": bad_recommend,
-                    "rows_written": total_rows,
-                    "rows_with_text": review_count,
-                    "rows_with_invalid_timestamp": invalid_timestamps,
-                    "files_skipped_on_error": skipped,
-                    "files_processed": len(files),
-                    "min_reviews_per_game": min_reviews_per_game,
-                    "min_interactions_per_user": min_interactions_per_user,
-                    "timestamp_unit": "milliseconds_utc",
-                    "user_id_source": "display_name",
-                },
+                report_payload,
                 ensure_ascii=False,
                 indent=2,
             ),

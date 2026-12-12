@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -21,6 +21,11 @@ from src.data.parsing import (
     label_from_rating,
     text_or_none,
     to_timestamp,
+)
+from src.data.review_quality import (
+    ReviewQualityConfig,
+    ReviewQualityFilter,
+    resolve_review_filter,
 )
 
 Catalog = Tuple[Dict[str, GameItem], Dict[str, GameStats]]  # (GameItem, GameStats)
@@ -132,12 +137,14 @@ class ParquetDataLoader(BaseDataLoader):
         game_col: str = "game_id",
         review_col: str = "review",
         chunksize: int = 200_000,
+        review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
     ) -> Tuple[Dict[Tuple[str, str], str], Dict[str, int]]:
         """
         Đọc file review rời (CSV: user, game, review) thành {(user_id, game_id): text}.
         Dùng khi cần nạp text tách riêng khỏi InteractionRecord. Cặp lặp thì giữ dòng đầu tiên.
-        Nội dung text giữ nguyên; dòng trống bị bỏ và đếm trong stats.
+        Nội dung text giữ nguyên nếu không truyền review_filter; dòng trống/bị lọc được đếm trong stats.
         """
+        active_filter = resolve_review_filter(review_filter)
         path = _require_source_path(reviews_path)
         try:
             header = list(pd.read_csv(path, nrows=0).columns)
@@ -156,7 +163,9 @@ class ParquetDataLoader(BaseDataLoader):
             raise DataValidationError(f"File review thiếu cột {missing}. Các cột hiện có: {header}")
 
         texts: Dict[Tuple[str, str], str] = {}
-        stats = {"rows_read": 0, "rows_blank_text": 0, "rows_duplicate_pair": 0}
+        stats: Dict[str, int] = {"rows_read": 0, "rows_blank_text": 0, "rows_duplicate_pair": 0}
+        if active_filter is not None:
+            stats["rows_filtered_quality"] = 0
         try:
             reader = pd.read_csv(
                 path,
@@ -172,10 +181,22 @@ class ParquetDataLoader(BaseDataLoader):
                     chunk[user_col].tolist(), chunk[game_col].tolist(), chunk[review_col].tolist()
                 ):
                     stats["rows_read"] += 1
-                    text = text_or_none(review)
-                    if text is None:
-                        stats["rows_blank_text"] += 1
-                        continue
+                    if active_filter is None:
+                        text = text_or_none(review)
+                        if text is None:
+                            stats["rows_blank_text"] += 1
+                            continue
+                    else:
+                        decision = active_filter.evaluate(review)
+                        if not decision.accepted:
+                            if decision.reason == "blank":
+                                stats["rows_blank_text"] += 1
+                            else:
+                                stats["rows_filtered_quality"] += 1
+                                reason_key = f"rows_filtered_{decision.reason}"
+                                stats[reason_key] = stats.get(reason_key, 0) + 1
+                            continue
+                        text = decision.text  # type: ignore[assignment]
                     key = (clean_id(user), clean_id(game))
                     if key in texts:
                         stats["rows_duplicate_pair"] += 1
