@@ -1,10 +1,24 @@
-# Steam Game Recommender — Evaluation và benchmark
+# Steam Game Recommender
+
+Đồ án xây dựng hệ thống đề xuất game với các tầng Data, Model, Service và Evaluation. Mọi tầng dùng chung DTO, giao diện và ngoại lệ trong `src/contracts/`.
+
+## Mã nguồn và tài liệu
+
+| Phần | Vị trí |
+| --- | --- |
+| Data | [`src/data/`](src/data/) |
+| Model | [`src/models/`](src/models/), [hướng dẫn bàn giao](docs/MODEL_HANDOFF.md) |
+| Service | [`src/service/`](src/service/) |
+| Evaluation | [`src/evaluation/`](src/evaluation/), [`benchmarks/`](benchmarks/), [giao thức benchmark](docs/evaluation.md) |
+| Hợp đồng | [`src/contracts/`](src/contracts/), [Contracts v1.1 cho model đã train](docs/Contracts_v1_1_Pretrained_2026-11-06.html) |
+
+## Evaluation và benchmark
 
 Phần Evaluation của dự án đánh giá hệ thống đề xuất game trên dữ liệu và artifact đã được xác minh. Luồng mở rộng hỗ trợ **Recall@K, NDCG@K, Precision@K, AUC**, phân tích cohort theo mức hoạt động train và bộ báo cáo có checksum/provenance.
 
 Baseline đi kèm nạp **BPR/TextBPR pretrained** của nhóm, fit **CornacMostPop** trên positive train gốc, rồi chấm các model trên cùng users, ground truth, history và catalog.
 
-Đọc hướng dẫn đầy đủ tại **[docs/evaluation.md](docs/evaluation.md)**. UI/Service có vòng chạy riêng; README này hướng dẫn CLI Evaluation và các tác vụ inference liên quan.
+Đọc hướng dẫn đầy đủ tại **[docs/evaluation.md](docs/evaluation.md)**. UI/Service có vòng chạy riêng; các mục dưới đây hướng dẫn CLI Evaluation và các tác vụ inference liên quan.
 
 ## 1. Các đường chạy
 
@@ -37,6 +51,14 @@ Cài dependency và kiểm tra:
 ~~~
 
 Nếu máy không có launcher py, dùng đường dẫn executable CPython 3.10 đã cài để tạo venv. Gọi Python trực tiếp như trên không cần activate PowerShell.
+
+Trên Linux hoặc macOS, thay executable bằng `.venv/bin/python`. Khi dùng Data với Parquet, cài thêm nhóm phụ thuộc `data`:
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[data]"
+~~~
+
+Nhóm phụ thuộc và cấu hình đóng gói nằm trong [pyproject.toml](pyproject.toml). Cấu hình đóng gói hiện bao gồm Model và contracts; các lệnh Data/Evaluation bên dưới chạy từ mã nguồn tại gốc repo.
 
 Dependency Evaluation được ghim:
 
@@ -80,7 +102,7 @@ Prepared data mới, cùng seed/tỷ lệ chia hoặc cùng dimensions chưa ch�
 
 ### Cài model từ archive đã tải
 
-Tên asset và checksum được ghi trong **[configs/pretrained_models.json](configs/pretrained_models.json)**.
+Tải hai bundle CPU từ [release pretrained-legacy-v1](https://github.com/quangminh23082007-hash/project_oop_25tnt1_messi_group/releases/tag/pretrained-legacy-v1) bằng tài khoản có quyền đọc repo. Tên asset và checksum được ghi trong **[configs/pretrained_models.json](configs/pretrained_models.json)**. Xem thêm [hướng dẫn model pretrained](docs/PRETRAINED_MODELS.md) và [metadata lần train gốc](docs/TRAINED_RUN_REFERENCE.json).
 
 ~~~powershell
 .\.venv\Scripts\python.exe -B scripts/install_model.py --archive "$env:USERPROFILE\Downloads\bpr-cpu-legacy-v1.zip" --model bpr
@@ -97,6 +119,18 @@ Có thể dùng chế độ download nếu đã cài GitHub CLI, đăng nhập v
 ~~~
 
 Prepared ZIP được cung cấp theo kênh artifact của nhóm cần giải nén thành đúng bốn file tại artifacts/prepared_original. Tránh lồng thêm một thư mục cùng tên. Installer model ở trên không tự cài prepared data.
+
+### Đề xuất bằng Model CLI và tích hợp ứng dụng
+
+Sau khi cài bundle, có thể chạy inference trực tiếp qua Model CLI:
+
+~~~powershell
+.\.venv\Scripts\python.exe -B scripts/recommend.py --model bpr --user "!" --k 10
+~~~
+
+`!` là một raw user ID trong dữ liệu huấn luyện. Model CLI dùng đề xuất theo độ phổ biến mặc định khi người dùng chưa có hồ sơ; thêm `--no-fallback` để kiểm tra hành vi báo lỗi. Khi tích hợp ứng dụng, nạp `PretrainedRecommender` một lần lúc khởi động, truyền lịch sử bổ sung qua `extra_seen`, dùng ID ứng dụng riêng và giữ nguyên mapping của bundle cho người dùng nguồn.
+
+Hành vi fallback của inference không thay đổi cohort benchmark warm-start; benchmark bên dưới giữ cùng users và protocol cho mọi model.
 
 ## 4. Chạy benchmark mở rộng
 
@@ -264,6 +298,15 @@ Mode này dùng bundle và [TRAINED_RUN_REFERENCE.json](docs/TRAINED_RUN_REFEREN
 10000 là số user mỗi phần xuất. Các file .csv.gz là dữ liệu nén gzip. Xem **[docs/export_all_users.md](docs/export_all_users.md)**.
 
 ## 9. Kiểm thử và phạm vi xác nhận
+
+Sau khi ghép source Model và Evaluation, chạy các nhóm test Model cùng bộ Evaluation:
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_team_models.py" -v
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_numerical_core.py" -v
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_pretrained.py" -v
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests/evaluation -p "test_*.py" -v
+~~~
 
 Giữ conftest.py và các bộ test tương thích cũ. Sáu file kiểm tra phần mở rộng:
 
