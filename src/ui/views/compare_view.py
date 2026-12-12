@@ -2,7 +2,7 @@ import streamlit as st
 
 from src.contracts.exceptions import ColdStartError, UnknownUserError
 from src.ui.components.error_handler import handle_ui_error
-from src.ui.components.game_card import render_recommendation_card
+from src.ui.components.game_card import render_comparison_card
 from src.ui.data import genre_options, user_id_options
 from src.ui.service_protocol import UIComparisonService, UIRecommendationService
 
@@ -14,38 +14,43 @@ def render_compare_view(service: UIRecommendationService) -> None:
         st.info("Chế độ hiện tại chưa hỗ trợ so sánh nhiều model. Chọn Demo để thử chức năng này.")
         return
 
-    if service.supports_catalog_filters:
-        st.caption("Cùng user, số lượng đề xuất và bộ lọc cho mỗi model. "
-                   "Điểm chỉ dùng để xếp hạng bên trong từng model, không dùng để chọn model tốt hơn.")
-    else:
-        st.caption(
-            "Các bundle chỉ được so sánh sau khi Service xác minh cùng dữ liệu, mapping và lịch sử tương tác. "
-            "Điểm của các model có thể khác thang đo."
-        )
-    st.caption("Loại game đã tương tác dùng lịch sử train và cùng một snapshot tương tác mới cho mọi model.")
+    st.caption("Cùng người chơi và bộ lọc. Điểm chỉ dùng để xếp hạng trong từng model.")
     names = service.available_models
-    selected_models = st.multiselect(
-        "Model cần so sánh", names, default=list(names[:2]), key="compare_models"
-    )
     users = user_id_options(service)
-    use_custom_user = st.checkbox("Nhập User ID khác", value=not bool(users), key="compare_custom")
-    if use_custom_user or not users:
-        user_id = st.text_input("User ID", key="compare_user_input")
-    else:
-        user_id = st.selectbox("User ID", users, key="compare_user_select")
+    model_col, user_col, count_col = st.columns([3, 2, 1])
+    with model_col:
+        selected_models = st.multiselect(
+            "Model", names, default=list(names[:3]), key="compare_models"
+        )
+    with user_col:
+        user_field = st.empty()
+        use_custom_user = st.checkbox("Nhập User ID khác", value=not bool(users), key="compare_custom")
+        if use_custom_user or not users:
+            user_id = user_field.text_input("Người chơi", key="compare_user_input")
+        else:
+            user_id = user_field.selectbox("Người chơi", users, key="compare_user_select")
+    with count_col:
+        top_k = st.slider("Số lượng game", min_value=1, max_value=20, value=5, key="compare_top_k")
 
-    top_k = st.slider("Top K", min_value=1, max_value=20, value=5, key="compare_top_k")
-    exclude_played = st.checkbox("Loại game đã tương tác", value=True, key="compare_exclude")
     genre_filter = None
     max_price = None
     price_currency = getattr(service, "price_currency", "USD")
+    supports_price = getattr(service, "supports_price_filter", service.supports_catalog_filters)
+    widths = ([2] if service.supports_catalog_filters else []) + ([2] if supports_price else []) + [2, 1]
+    filters = iter(st.columns(widths, vertical_alignment="bottom"))
     if service.supports_catalog_filters:
-        selected_genres = st.multiselect("Thể loại", genre_options(service), key="compare_genres")
-        genre_filter = selected_genres or None
-    if getattr(service, "supports_price_filter", service.supports_catalog_filters):
-        currency_suffix = f" ({price_currency})" if price_currency else ""
-        if st.checkbox(f"Giới hạn giá{currency_suffix}", key="compare_limit_price"):
-            max_price = st.number_input("Giá tối đa", min_value=0.0, value=50.0, key="compare_max_price")
+        genre_filter = next(filters).multiselect("Thể loại", genre_options(service), key="compare_genres") or None
+    if supports_price:
+        with next(filters):
+            currency_suffix = f" ({price_currency})" if price_currency else ""
+            price_field = st.empty()
+            if st.checkbox(f"Giới hạn giá{currency_suffix}", key="compare_limit_price"):
+                max_price = price_field.number_input("Giá tối đa", min_value=0.0, value=50.0, key="compare_max_price")
+    exclude_played = next(filters).checkbox(
+        "Loại game đã tương tác", value=True, key="compare_exclude",
+        help="Dùng cùng lịch sử train và tương tác mới trong phiên cho mọi model.",
+    )
+    submit_col = next(filters)
 
     snapshot_provider = getattr(service, "get_interaction_snapshot", None)
     snapshot = tuple(snapshot_provider(user_id)) if user_id.strip() and callable(snapshot_provider) else ()
@@ -58,7 +63,7 @@ def render_compare_view(service: UIRecommendationService) -> None:
         st.session_state.pop("compare_saved_result", None)
         saved = None
         st.info("Đầu vào hoặc lịch sử đã thay đổi. Bấm So sánh để cập nhật kết quả.")
-    submitted = st.button("So sánh", key="compare_submit", type="primary", disabled=not selected_models)
+    submitted = submit_col.button("So sánh", key="compare_submit", type="primary", disabled=not selected_models)
     if submitted:
         st.session_state.pop("compare_saved_result", None)
         try:
@@ -96,4 +101,4 @@ def render_compare_view(service: UIRecommendationService) -> None:
                 if not entry.recommendations:
                     st.info("Không còn game phù hợp với điều kiện đã chọn.")
                 for recommendation in entry.recommendations:
-                    render_recommendation_card(recommendation, price_currency=price_currency)
+                    render_comparison_card(recommendation, price_currency=price_currency)
