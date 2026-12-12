@@ -6,15 +6,23 @@ from pathlib import Path
 
 import numpy as np
 
+from src.pretrained_catalog import PRETRAINED_MODEL_TYPES
+
 from .base import BaseRecommender
 from .data import file_sha256, write_json
 from .evaluation import top_k
 from .models import (BPRMatrixFactorization, TextBPRMatrixFactorization,
                      PopularityRecommender, pair_sets, positive_int, validate_pairs)
 
+_MODEL_SOURCES = {model_type: source for source, model_type in PRETRAINED_MODEL_TYPES.items()}
+_FULL_MODELS = {
+    "BPRMatrixFactorization": BPRMatrixFactorization,
+    "TextBPRMatrixFactorization": TextBPRMatrixFactorization,
+}
+
 
 class CompactRecommender(BaseRecommender):
-    """Inference-only P and effective item factors R = Q + X @ W.T."""
+    """Score saved user factors P against effective item factors R."""
 
     def fit(self, *args, **kwargs):
         raise RuntimeError("The compact export is inference-only; use the training pipeline to refit")
@@ -59,17 +67,18 @@ def save_bundle(folder, model, popularity, data, *, compact=False):
 def load_bundle(folder):
     folder = Path(folder)
     info = json.loads((folder / "model_info.json").read_text(encoding="utf-8"))
-    types = {"BPRMatrixFactorization": BPRMatrixFactorization,
-             "TextBPRMatrixFactorization": TextBPRMatrixFactorization}
-    if info.get("format_version") != 3 or info.get("model_type") not in types:
+    model_type = info.get("model_type")
+    if info.get("format_version") != 3 or model_type not in _MODEL_SOURCES:
         raise ValueError("Unsupported bundle: use the new training/export commands")
-    if info.get("weights_sha256") != file_sha256(folder / "weights.npz"):
-        raise ValueError("Saved weights changed or the download is incomplete")
     representation = info.get("representation")
     if representation not in ("full", "compact"):
         raise ValueError("Unsupported model representation")
+    if representation == "full" and model_type not in _FULL_MODELS:
+        raise ValueError(f"{model_type} requires a compact CPU bundle")
+    if info.get("weights_sha256") != file_sha256(folder / "weights.npz"):
+        raise ValueError("Saved weights changed or the download is incomplete")
     model = (CompactRecommender() if representation == "compact"
-             else types[info["model_type"]](**info["config"]))
+             else _FULL_MODELS[model_type](**info["config"]))
     model.n_users, model.n_items = len(info["user_ids"]), len(info["item_ids"])
     positive_int(model.n_users, "n_users")
     positive_int(model.n_items, "n_items")
@@ -104,7 +113,7 @@ def load_bundle(folder):
     model.best_epoch, model.history = info["best_epoch"], info["history"]
     model.feature_info = info.get("feature_info")
     model.training_info = info.get("training_info")
-    model.source = "text_bpr" if info["model_type"] == "TextBPRMatrixFactorization" else "bpr"
+    model.source = _MODEL_SOURCES[model_type]
     return model, popularity, info, seen
 
 

@@ -218,7 +218,7 @@ def legacy_fingerprint(mapping, arrays):
     return digest.hexdigest()
 
 
-def make_legacy_fixture(directory):
+def make_legacy_fixture(directory, *, include_lightgcn=False):
     root = Path(directory)
     prepared_dir = root / "prepared"
     prepared_dir.mkdir(parents=True, exist_ok=True)
@@ -280,10 +280,13 @@ def make_legacy_fixture(directory):
         (prepared_dir / name).write_text(json.dumps(value), encoding="utf-8")
     np.savez_compressed(prepared_dir / "dataset.npz", **arrays)
     bundles = {}
-    for kind, model_type in (
+    bundle_types = [
         ("bpr", "BPRMatrixFactorization"),
         ("text_bpr", "TextBPRMatrixFactorization"),
-    ):
+    ]
+    if include_lightgcn:
+        bundle_types.append(("lightgcn", "LightGCNRecommender"))
+    for kind, model_type in bundle_types:
         bundle = root / "models" / kind / "cpu"
         bundle.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(

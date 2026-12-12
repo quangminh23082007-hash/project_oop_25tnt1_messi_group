@@ -213,9 +213,10 @@ def create_real_service(model_kind: str = "bpr") -> UIServiceAdapter:
     unavailable_reason: Optional[str] = None
 
     if missing:
+        bundle_name = spec.archive_name or f"the {display_name} CPU bundle"
         unavailable_reason = (
             f"{display_name} bundle is not installed at '{model_dir}'. "
-            f"Missing: {', '.join(missing)}. Install {spec.archive_name}."
+            f"Missing: {', '.join(missing)}. Install {bundle_name}."
         )
     else:
         try:

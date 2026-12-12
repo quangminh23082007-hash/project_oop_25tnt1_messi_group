@@ -42,7 +42,7 @@ def test_real_factory_wraps_pretrained_service(monkeypatch, tmp_path):
     assert service.is_ready is True
     assert service.supports_catalog_filters is False
     assert service.supports_model_comparison is True
-    assert service.available_models == ("BPR", "TextBPR")
+    assert service.available_models == ("BPR", "TextBPR", "LightGCN")
 
 
 def test_real_factory_isolates_sessions_and_reuses_inference_arrays(monkeypatch, tmp_path):

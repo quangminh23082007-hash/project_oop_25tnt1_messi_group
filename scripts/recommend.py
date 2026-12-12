@@ -8,11 +8,12 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.models.pretrained import PretrainedRecommender
+from src.pretrained_catalog import PRETRAINED_MODELS
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', choices=('bpr', 'text-bpr'), default='bpr')
+    parser.add_argument('--model', choices=tuple(PRETRAINED_MODELS), default='bpr')
     parser.add_argument('--model-dir', type=Path)
     parser.add_argument('--user', required=True, help='Exact original source ID, not an app display name')
     parser.add_argument('--k', type=int, default=10)
@@ -24,7 +25,7 @@ def main():
     parser.set_defaults(allow_fallback=True)
     parser.add_argument('--extra-seen', nargs='*', default=[])
     args = parser.parse_args()
-    folder = args.model_dir or ROOT / 'artifacts/models' / args.model.replace('-', '_') / 'cpu'
+    folder = args.model_dir or ROOT / 'artifacts/models' / PRETRAINED_MODELS[args.model].folder / 'cpu'
     print('Loading weights once; this can take a few minutes...', file=sys.stderr, flush=True)
     start = time.perf_counter()
     model = PretrainedRecommender.load(folder, allow_cold_start_fallback=args.allow_fallback)

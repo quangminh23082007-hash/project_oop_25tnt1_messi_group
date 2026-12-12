@@ -147,7 +147,7 @@ def test_default_style_deadline_keeps_other_model_running_and_limits_busy_worker
 def test_installed_comparison_with_format3_cpu_fixtures(monkeypatch, tmp_path):
     import src.integration as integration
 
-    fixture = make_legacy_fixture(tmp_path)
+    fixture = make_legacy_fixture(tmp_path, include_lightgcn=True)
     folders = {
         kind: fixture["bundles"][spec.folder] for kind, spec in integration.PRETRAINED_MODELS.items()
     }
@@ -156,7 +156,7 @@ def test_installed_comparison_with_format3_cpu_fixtures(monkeypatch, tmp_path):
     monkeypatch.setenv("RECSYS_COMPARISON_DATA_FINGERPRINT", fixture["fingerprint"])
     user = fixture["user_ids"][0]
     session = integration.create_real_service("bpr")
-    names = ["BPR", "TextBPR"]
+    names = ["BPR", "TextBPR", "LightGCN"]
     seen = {game.item_id for game in session.get_user_played_games(user)}
     first = session.compare_recommendations(user, names, top_k=2)
     assert all(entry.status == "success" and len(entry.recommendations) == 2 for entry in first.results.values())

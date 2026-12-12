@@ -1,4 +1,4 @@
-"""Configuration for legacy pretrained bundles supported by the UI."""
+"""Names, types and install locations for pretrained CPU bundles."""
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -7,11 +7,19 @@ from types import MappingProxyType
 class PretrainedModelSpec:
     folder: str
     display_name: str
-    archive_name: str
+    model_type: str
+    archive_name: str | None = None
 
 
 # Only bundles implementing the legacy pretrained API belong in this catalog.
 PRETRAINED_MODELS = MappingProxyType({
-    "bpr": PretrainedModelSpec("bpr", "BPR", "bpr-cpu-legacy-v1.zip"),
-    "text-bpr": PretrainedModelSpec("text_bpr", "TextBPR", "text-bpr-cpu-legacy-v1.zip"),
+    "bpr": PretrainedModelSpec("bpr", "BPR", "BPRMatrixFactorization", "bpr-cpu-legacy-v1.zip"),
+    "text-bpr": PretrainedModelSpec(
+        "text_bpr", "TextBPR", "TextBPRMatrixFactorization", "text-bpr-cpu-legacy-v1.zip",
+    ),
+    "lightgcn": PretrainedModelSpec("lightgcn", "LightGCN", "LightGCNRecommender"),
+})
+
+PRETRAINED_MODEL_TYPES = MappingProxyType({
+    spec.folder: spec.model_type for spec in PRETRAINED_MODELS.values()
 })
