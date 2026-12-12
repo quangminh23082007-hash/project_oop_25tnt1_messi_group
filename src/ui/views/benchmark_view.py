@@ -73,22 +73,8 @@ def _metric_key(rows: list[dict[str, Any]], target: str) -> str | None:
 
 @handle_ui_error
 def render_benchmark_view(service: UIRecommendationService) -> None:
-    st.subheader("Quản lý mô hình và đối chuẩn")
+    st.subheader("Kết quả đối chuẩn")
 
-    st.markdown('<div class="section-label">Thao tác nhanh trên Service</div>', unsafe_allow_html=True)
-    col_info, col_toggle = st.columns([2, 1])
-    with col_info:
-        st.markdown(f"**Mô hình hiện tại:** `{service.model_name}`")
-        st.markdown(f"**Trạng thái:** `{'SẴN SÀNG' if service.is_ready else 'CHƯA SẴN SÀNG'}`")
-    with col_toggle:
-        current = service.allow_cold_start_fallback
-        enabled = st.toggle("Bật fallback cold-start", value=current, key="benchmark_fallback")
-        if enabled != current:
-            service.allow_cold_start_fallback = enabled
-            st.rerun()
-
-    st.divider()
-    st.markdown('<div class="section-label">Quantitative Benchmark</div>', unsafe_allow_html=True)
     summary_path = _summary_path()
     rows = _load_summary(summary_path)
     if not rows:
@@ -97,22 +83,11 @@ def render_benchmark_view(service: UIRecommendationService) -> None:
         identity_provider = getattr(service, "get_benchmark_identities", None)
         identities = identity_provider() if callable(identity_provider) else {}
         audit = audit_report(summary_path, rows, identities)
-        st.caption(f"Run: {audit['run_id']} | Nguồn: {audit['source']}")
-        st.caption(
-            f"Thời điểm UTC: {audit.get('created_at_utc') or 'không rõ'} | "
-            f"Split: {audit.get('split') or 'không rõ'} | "
-            f"User đánh giá: {audit.get('evaluated_users', 'không rõ')}"
-        )
         if audit["comparable"]:
-            st.success("Đã đối chiếu phiên bản model và ngữ cảnh đánh giá. Chỉ biểu diễn model khớp bên dưới.")
+            st.caption(f"Tập {audit['split']} · {audit['evaluated_users']} người chơi · "
+                       "Biểu đồ hiển thị các model đã đối chiếu.")
         else:
             st.warning("Báo cáo lịch sử/chưa xác minh đầy đủ. Không dùng số liệu này để kết luận chất lượng model đang chạy.")
-        labels = {"matched": "Khớp checkpoint", "mismatch": "Khác checkpoint", "unknown": "Chưa xác minh"}
-        model_status = {entry["model"]: labels[entry["status"]] for entry in audit["models"]}
-        display_rows = [{**row, "Đối chiếu model": model_status.get(str(row.get("model_name", "")), "Chưa xác minh")} for row in rows]
-        render_metric_table(display_rows)
-        with st.expander("Phiên bản model và ngữ cảnh lần chạy"):
-            st.json(audit)
         verified_names = {entry["model"] for entry in audit["models"] if entry["status"] == "matched"}
         model_key = next(
             (key for key in rows[0] if key.casefold() in {"model", "model_name", "name"}),
@@ -127,7 +102,36 @@ def render_benchmark_view(service: UIRecommendationService) -> None:
             ]
             if chart_rows:
                 st.markdown("**So sánh NDCG@5**")
-                st.bar_chart(chart_rows, x="Mô hình", y="NDCG@5")
+                st.bar_chart(chart_rows, x="Mô hình", y="NDCG@5", height=210, color="#1f6feb")
+
+        metrics = {name: _metric_key(rows, name) for name in ("NDCG@5", "NDCG@10", "Recall@5", "Recall@10")}
+        labels = {"matched": "Khớp checkpoint", "mismatch": "Khác checkpoint", "unknown": "Chưa xác minh"}
+        statuses = {entry["model"]: labels[entry["status"]] for entry in audit["models"]}
+        summary = []
+        for row in rows:
+            model = str(row.get(model_key, "—"))
+            scores = {label: row.get(key) if key else None for label, key in metrics.items()}
+            summary.append({"Model": model, **scores, "Đối chiếu": statuses.get(model, "Chưa xác minh")})
+        render_metric_table(summary)
+
+        with st.expander("Chi tiết lần chạy"):
+            st.text(f"Run ID: {audit['run_id']}\nCSV: {audit['source']}")
+            st.caption(f"Thời điểm UTC: {audit.get('created_at_utc') or 'không rõ'}")
+            render_metric_table(rows)
+            st.json(audit)
+
+    st.divider()
+    st.markdown('<div class="section-label">Thao tác nhanh trên Service</div>', unsafe_allow_html=True)
+    col_info, col_toggle = st.columns([2, 1])
+    with col_info:
+        st.markdown(f"**Mô hình hiện tại:** `{service.model_name}`")
+        st.markdown(f"**Trạng thái:** `{'SẴN SÀNG' if service.is_ready else 'CHƯA SẴN SÀNG'}`")
+    with col_toggle:
+        current = service.allow_cold_start_fallback
+        enabled = st.toggle("Bật fallback cold-start", value=current, key="benchmark_fallback")
+        if enabled != current:
+            service.allow_cold_start_fallback = enabled
+            st.rerun()
 
     st.divider()
     st.markdown('<div class="section-label">So sánh định tính trên một user</div>', unsafe_allow_html=True)
