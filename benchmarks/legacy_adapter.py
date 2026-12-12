@@ -1,9 +1,17 @@
+"""Verified original-format datasets and inference-only scoring providers.
+
+Preflight validates each legacy core through the existing public load_bundle
+function and releases it. Provider loading validates afresh and retains the
+returned model for public score_all calls, without accessing private serving
+fields or creating a complete catalog of RecommendationResult objects. No model
+fitting or fallback occurs.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
-from numbers import Integral, Real
+from collections.abc import Mapping, Sequence, Set
+from numbers import Integral
 from pathlib import Path
 from time import perf_counter
 from types import MappingProxyType
@@ -13,6 +21,7 @@ import numpy as np
 
 from src.contracts.dto import ScoredItem
 from src.contracts.exceptions import DataValidationError, InvalidParameterError
+from src.contracts.extensions import ModelCapabilities, to_jsonable
 from src.evaluation.protocol import RankingEvaluationData
 
 
@@ -99,6 +108,124 @@ def _seen_indices(values, num_items):
     return result
 
 
+def _item_indices(values, num_items):
+    """Validate ordered internal IDs; retain their order and repetitions."""
+    if np.ma.isMaskedArray(values) and np.any(np.ma.getmaskarray(values)):
+        raise InvalidParameterError("item_ids must not contain masked/missing IDs.")
+    if isinstance(values, np.ndarray):
+        if values.ndim != 1:
+            raise InvalidParameterError("item_ids must be one-dimensional.")
+        if values.dtype.kind in "iu":
+            if values.size and ((values < 0).any() or (values >= num_items).any()):
+                raise InvalidParameterError("item_ids contains an index outside the original mapping.")
+            return np.array(values, dtype=np.int64, copy=True, subok=False)
+        if values.size == 0:
+            return np.empty(0, dtype=np.int64)
+        if values.dtype.kind != "O":
+            raise InvalidParameterError("item_ids must contain integer indices excluding bool.")
+        values = tuple(values)
+    elif (isinstance(values, (str, bytes, bytearray, Mapping, Set))
+          or not isinstance(values, Sequence)):
+        raise InvalidParameterError("item_ids must be an ordered sequence of internal indices.")
+    items = tuple(_integer(value, "item index") for value in values)
+    if any(item >= num_items for item in items):
+        raise InvalidParameterError("item_ids contains an index outside the original mapping.")
+    return np.asarray(items, dtype=np.int64)
+
+
+def _score_vector(raw, num_items):
+    """Check the array backend contract without coercing scores to float64."""
+    if np.ma.isMaskedArray(raw) and np.any(np.ma.getmaskarray(raw)):
+        raise DataValidationError("Loaded model scores must not contain masked/missing values.")
+    if (not isinstance(raw, np.ndarray) or raw.ndim != 1
+            or raw.shape != (num_items,) or raw.dtype.kind not in "fiu"):
+        raise DataValidationError(
+            "Loaded model score_all must return one real numeric array value per mapped item."
+        )
+    scores = np.array(raw, copy=True, subok=False)
+    if not np.isfinite(scores).all():
+        raise DataValidationError("Loaded model scores must be finite.")
+    return scores
+
+
+def _top_positions(scores, top_k):
+    # Candidates are supplied in ascending internal-ID order. Preserve that
+    # order within equal-score groups while visiting score groups descending.
+    # Negating uint64 or int64-min scores would overflow and corrupt ranking.
+    order = np.argsort(scores, kind="stable")
+    ordered = scores[order]
+    starts = np.concatenate((np.array([0], dtype=np.intp),
+                             np.flatnonzero(ordered[1:] != ordered[:-1]) + 1))
+    ends = np.concatenate((starts[1:], np.array([len(scores)], dtype=np.intp)))
+    wanted = min(top_k, len(scores))
+    selected = []
+    for lo, hi in zip(starts[::-1], ends[::-1]):
+        selected.extend(order[lo:hi][:wanted - len(selected)].tolist())
+        if len(selected) == wanted:
+            break
+    return selected
+
+
+def _verify_model_identity(info, prepared):
+    if not isinstance(info, Mapping) or info.get("data_fingerprint") != prepared.data_fingerprint:
+        raise DataValidationError("Saved model and original prepared fingerprint do not match.")
+    if (info.get("user_ids") != list(prepared.user_ids)
+            or info.get("item_ids") != list(prepared.item_ids)):
+        raise DataValidationError("Saved model and original prepared ID order do not match.")
+
+
+def _verify_training_history(actual, expected):
+    # Both loaders normalize to sorted unique (user,item) pairs. Compare all
+    # TRAIN observations, including negatives, without constructing user sets
+    # or a second catalog-wide history dictionary.
+    if (not isinstance(actual, np.ndarray) or actual.dtype.kind not in "iu"
+            or actual.shape != expected.shape):
+        raise DataValidationError("Saved model training history does not match original prepared history.")
+    for start in range(0, len(expected), 250_000):
+        if not np.array_equal(actual[start:start + 250_000], expected[start:start + 250_000]):
+            raise DataValidationError("Saved model training history does not match original prepared history.")
+
+
+def _load_verified_legacy_model(folder, prepared):
+    """Load and validate one core through Model's public loader, without scoring.
+
+    Both global preflight and SavedModelRanker use this boundary. Preflight
+    discards the returned core; preparation loads it afresh so no cached audit
+    can authorize a checkpoint that changed after preflight.
+    """
+    if not isinstance(prepared, LegacyPrepared):
+        raise DataValidationError("prepared must be a verified LegacyPrepared instance.")
+    folder = Path(folder).expanduser().resolve()
+    info = _read_json(folder / "model_info.json")
+    _verify_model_identity(info, prepared)
+    if (info.get("format_version") != 3 or info.get("representation") not in ("compact", "full")
+            or info.get("model_type") not in {"BPRMatrixFactorization", "TextBPRMatrixFactorization"}):
+        raise DataValidationError("Unsupported saved legacy model format/type.")
+    declared = info.get("weights_sha256")
+    if (not isinstance(declared, str) or len(declared) != 64
+            or any(char not in "0123456789abcdef" for char in declared)):
+        raise DataValidationError("Saved artifact must declare a SHA256 weight checksum.")
+    metadata_hash = _file_hash(folder / "model_info.json")
+    from src.models._array.service import load_bundle
+
+    # Model owns checkpoint parsing, required arrays, finite weights and factor
+    # dimensions. Evaluation adds the original source identity/history checks.
+    started = perf_counter()
+    try:
+        model, _, loaded_info, loaded_history = load_bundle(folder)
+    except (OSError, ValueError, KeyError, TypeError, EOFError, BadZipFile) as error:
+        raise DataValidationError("Cannot load the trained legacy model bundle.") from error
+    _verify_model_identity(loaded_info, prepared)
+    if metadata_hash != _file_hash(folder / "model_info.json") or loaded_info != info:
+        raise DataValidationError("Saved model metadata changed while loading.")
+    if (not callable(getattr(model, "score_all", None))
+            or _integer(getattr(model, "n_users", None), "loaded num_users", 1) != prepared.num_users
+            or _integer(getattr(model, "n_items", None), "loaded num_items", 1) != prepared.num_items):
+        raise DataValidationError("Loaded model scoring dimensions do not match the original mapping.")
+    _verify_training_history(loaded_history, prepared.arrays["train_seen"])
+    return model, info, metadata_hash, perf_counter() - started
+
+
 class LegacyPrepared:
     @classmethod
     def load(cls, folder):
@@ -163,6 +290,15 @@ class LegacyPrepared:
         hi = np.searchsorted(array[:, 0], user_id, side="right")
         return frozenset(int(item) for item in array[lo:hi, 1])
 
+    def get_positive_train_count(self, user_id):
+        """Count unique positive TRAIN pairs, not all seen observations."""
+        user_id = _integer(user_id, "user_id")
+        if user_id >= self.num_users:
+            raise InvalidParameterError("user_id is outside the original mapping.")
+        lo = np.searchsorted(self.train[:, 0], user_id, side="left")
+        hi = np.searchsorted(self.train[:, 0], user_id, side="right")
+        return int(hi - lo)
+
     def context(self, split, *, max_users=0, seed=42):
         if split not in ("validation", "test"):
             raise InvalidParameterError("split must be validation or test.")
@@ -182,8 +318,9 @@ class LegacyPrepared:
             user_ids=tuple(int(user_id) for user_id in users),
             get_relevant_items=lambda user_id: self._items(targets, user_id),
             get_seen_items=lambda user_id: self._items(history, user_id),
-            has_positive_train=lambda user_id: bool(self._items(self.train, user_id)),
+            has_positive_train=lambda user_id: self.get_positive_train_count(user_id) > 0,
             data_fingerprint=self.data_fingerprint,
+            get_positive_train_count=self.get_positive_train_count,
         )
 
     def metadata(self):
@@ -206,36 +343,46 @@ class SavedModelRanker:
         if name is not None and (not isinstance(name, str) or not name.strip()):
             raise InvalidParameterError("name must be a nonempty string.")
         folder = Path(folder).expanduser().resolve()
-        info = _read_json(folder / "model_info.json")
-        if info.get("data_fingerprint") != prepared.data_fingerprint:
-            raise DataValidationError("Saved model and original prepared fingerprint do not match.")
-        if (info.get("user_ids") != list(prepared.user_ids)
-                or info.get("item_ids") != list(prepared.item_ids)):
-            raise DataValidationError("Saved model and original prepared ID order do not match.")
-        from src.models.pretrained import PretrainedRecommender
-
-        started = perf_counter()
-        recommender = PretrainedRecommender.load(folder, allow_cold_start_fallback=False)
-        elapsed = perf_counter() - started
+        model, info, metadata_hash, elapsed = _load_verified_legacy_model(folder, prepared)
         obj = cls()
-        obj._recommender = recommender
+        obj._model = model
         obj._info = {key: value for key, value in info.items()
                      if key not in {"user_ids", "item_ids", "catalog", "history"}}
         obj._item_ids = prepared.item_ids
-        obj._item_map = {raw_id: index for index, raw_id in enumerate(prepared.item_ids)}
         obj._user_ids = prepared.user_ids
         obj._prepared = prepared
-        obj._verified_users = set()
         obj.folder = folder
-        obj.name = name.strip() if name is not None else recommender.model_name
+        obj.name = name.strip() if name is not None else model.source
         obj.model_type = info.get("model_type")
         obj.num_users = prepared.num_users
         obj.num_items = prepared.num_items
         obj.data_fingerprint = prepared.data_fingerprint
         obj.load_seconds = elapsed
+        # Preserve the legacy numeric attribute; v2 provenance below records
+        # a null fit duration because no fitting occurs during this load/run.
         obj.fit_seconds = 0.0
-        obj._metadata_hash = _file_hash(folder / "model_info.json")
+        obj.fit_performed = False
+        obj.capabilities = ModelCapabilities(
+            can_fit=False, can_score_items=True, can_rank_items=True,
+            can_score_global=False, requires_item_features=False,
+        )
+        obj._metadata_hash = metadata_hash
         return obj
+
+    def score_items(self, user_id: int, item_ids: Sequence[int]) -> np.ndarray:
+        """Score the exact requested internal IDs, including order/repetitions.
+
+        This method does not filter history, select top-K, fit, or fall back to
+        popularity. The evaluator supplies the complete candidate set for AUC.
+        """
+        user_id = _integer(user_id, "user_id")
+        if user_id >= self.num_users:
+            raise InvalidParameterError("user_id is outside the original mapping.")
+        items = _item_indices(item_ids, self.num_items)
+        if not len(items):
+            return np.empty(0, dtype=float)
+        scores = _score_vector(self._model.score_all(user_id), self.num_items)
+        return scores[items].copy()
 
     def rank_items(self, user_id, *, top_k, seen_items):
         user_id = _integer(user_id, "user_id")
@@ -246,32 +393,22 @@ class SavedModelRanker:
         training_seen = self._prepared._items(self._prepared.arrays["train_seen"], user_id)
         if not training_seen.issubset(seen):
             raise DataValidationError("Ranking history must include all original TRAIN observations.")
-        if user_id not in self._verified_users:
-            original_seen = {game.item_id for game in self._recommender.get_user_played_games(self._user_ids[user_id])}
-            expected_seen = {self._item_ids[index] for index in training_seen}
-            if original_seen != expected_seen:
-                raise DataValidationError("Saved model training history does not match original prepared history.")
-            self._verified_users.add(user_id)
-        rows = self._recommender.recommend_games(
-            self._user_ids[user_id], top_k=top_k, exclude_played=True,
-            extra_seen=tuple(self._item_ids[index] for index in sorted(seen)),
-        )
-        result = []
-        used = set()
-        for row in rows:
-            item = self._item_map.get(row.game_id)
-            score = row.predicted_score
-            if (item is None or item in seen or item in used or row.is_fallback
-                    or isinstance(score, bool) or not isinstance(score, Real) or not np.isfinite(score)):
-                raise DataValidationError("Saved model returned an invalid personalized ranking.")
-            used.add(item)
-            result.append(ScoredItem(item, float(score)))
-        return tuple(result)
+        mask = np.ones(self.num_items, dtype=bool)
+        if seen:
+            mask[np.fromiter(seen, dtype=np.int64, count=len(seen))] = False
+        candidates = np.flatnonzero(mask)
+        if not len(candidates):
+            return ()
+        scores = self.score_items(user_id, candidates)
+        order = _top_positions(scores, top_k)
+        return tuple(ScoredItem(int(candidates[index]), scores[index].item()) for index in order)
 
     def metadata(self):
         info = self._info
         return {"folder": str(self.folder), "name": self.name,
-                "class": "src.models.pretrained.PretrainedRecommender",
+                "class": "benchmarks.legacy_adapter.SavedModelRanker",
+                "loader": "src.models._array.service.load_bundle",
+                "score_api": "score_items/internal_indices/1",
                 "model_type": info.get("model_type"), "format_version": info.get("format_version"),
                 "representation": info.get("representation"), "data_fingerprint": self.data_fingerprint,
                 "weights_sha256": info.get("weights_sha256"), "model_info_sha256": self._metadata_hash,
@@ -279,7 +416,10 @@ class SavedModelRanker:
                 "best_epoch": info.get("best_epoch"), "config": info.get("config"),
                 "data_config": info.get("data_config"), "training_info": info.get("training_info"),
                 "feature_info": info.get("feature_info"), "limitations": info.get("data_limitations", []),
-                "load_seconds": self.load_seconds, "fit_seconds": self.fit_seconds,
+                "load_seconds": self.load_seconds, "fit_seconds": None,
+                "legacy_fit_seconds": self.fit_seconds, "fit_performed": self.fit_performed,
+                "capabilities": to_jsonable(self.capabilities),
+                "training_history_verified": "all_original_train_observations_at_load",
                 "retrained_this_run": False}
 
 

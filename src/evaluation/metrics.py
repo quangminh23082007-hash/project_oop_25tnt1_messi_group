@@ -15,6 +15,7 @@ __all__ = [
     "RankingMetric",
     "RecallAtK",
     "NDCGAtK",
+    "PrecisionAtK",
 ]
 
 
@@ -139,3 +140,18 @@ class NDCGAtK(RankingMetric):
             for rank in range(1, ideal_hits + 1)
         )
         return dcg / idcg
+
+class PrecisionAtK(RankingMetric):
+    """Fraction of relevant items in top-K, always divided by the requested K."""
+
+    @property
+    def name(self) -> str:
+        return f"Precision@{self.k}"
+
+    def _compute_score(
+        self,
+        ground_truth: set[int],
+        top_items: Sequence[int],
+    ) -> float:
+        hits = len(ground_truth.intersection(top_items))
+        return hits / self.k

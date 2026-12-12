@@ -22,7 +22,7 @@ from src.contracts.exceptions import (
 from src.contracts.interfaces import BaseMetric
 from src.evaluation import protocol as protocol_module
 from src.evaluation import result as result_module
-from src.evaluation.metrics import NDCGAtK, RankingMetric, RecallAtK
+from src.evaluation.metrics import NDCGAtK, PrecisionAtK, RankingMetric, RecallAtK
 from src.evaluation.protocol import EvaluationProtocol, validate_interactions
 from src.evaluation.result import save_results, summarize_result
 
@@ -47,18 +47,30 @@ def make_result(name="Model", metric="Recall@2"):
 
 
 class MetricTests(unittest.TestCase):
-    def test_shared_base_and_readonly_cutoff(self):
-        self.assertTrue(issubclass(RecallAtK, BaseMetric))
-        self.assertTrue(issubclass(NDCGAtK, BaseMetric))
+    METRIC_CLASSES = (RecallAtK, NDCGAtK, PrecisionAtK)
 
+    def test_shared_base_and_readonly_cutoff(self):
         with self.assertRaises(TypeError):
             RankingMetric(2)
 
-        metric = RecallAtK(2)
-        self.assertEqual(metric.name, "Recall@2")
+        for metric_class, name in (
+            (RecallAtK, "Recall@2"),
+            (NDCGAtK, "NDCG@2"),
+            (PrecisionAtK, "Precision@2"),
+        ):
+            with self.subTest(metric=metric_class.__name__):
+                self.assertTrue(issubclass(metric_class, BaseMetric))
+                metric = metric_class(2)
+                self.assertEqual(metric.name, name)
+                self.assertEqual(metric.k, 2)
+                with self.assertRaises(AttributeError):
+                    metric.k = 3
 
-        with self.assertRaises(AttributeError):
-            metric.k = 3
+    def test_default_and_numpy_integer_cutoffs(self):
+        for metric_class in self.METRIC_CLASSES:
+            with self.subTest(metric=metric_class.__name__):
+                self.assertEqual(metric_class().k, 10)
+                self.assertEqual(metric_class(np.int64(2)).k, 2)
 
     def test_formulas_cutoff_and_discount(self):
         self.assertEqual(
@@ -85,52 +97,162 @@ class MetricTests(unittest.TestCase):
             expected,
         )
 
-        for metric in (RecallAtK(2), NDCGAtK(2)):
-            self.assertEqual(metric.compute({1}, []), 0.0)
-            self.assertEqual(metric.compute([], [], 0), 0.0)
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            with self.subTest(metric=metric.name):
+                self.assertEqual(metric.compute({1}, []), 0.0)
+                self.assertEqual(metric.compute([], [], 0), 0.0)
+                self.assertEqual(metric.compute(set(), [0, 1], 2), 0.0)
+
+    def test_precision_uses_requested_k_for_short_rankings(self):
+        metric = PrecisionAtK(5)
+        self.assertEqual(metric.compute({1, 2}, [1, 2]), 0.4)
+        self.assertEqual(metric.compute({1, 2}, [1]), 0.2)
+        self.assertEqual(metric.compute({1, 2}, []), 0.0)
+
+        # Even when the entire catalog has only two items, the divisor is K=5.
+        self.assertEqual(metric.compute({0, 1}, [0, 1], 2), 0.4)
+
+    def test_precision_and_recall_have_different_denominators(self):
+        relevant = {1, 2, 3, 4}
+        ranking = [1, 5, 2]
+        self.assertAlmostEqual(PrecisionAtK(3).compute(relevant, ranking), 2 / 3)
+        self.assertEqual(RecallAtK(3).compute(relevant, ranking), 0.5)
+
+    def test_precision_counts_only_items_within_cutoff(self):
+        relevant = {1, 2, 3}
+        self.assertEqual(PrecisionAtK(2).compute(relevant, [4, 1, 2, 3]), 0.5)
+        self.assertEqual(PrecisionAtK(2).compute(relevant, [4, 5, 1, 2]), 0.0)
+        self.assertEqual(PrecisionAtK(2).compute(relevant, [1, 2, 4]), 1.0)
+
+    def test_rank_one_hit_and_miss(self):
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(1)
+            with self.subTest(metric=metric.name):
+                self.assertEqual(metric.compute({1}, [1, 2]), 1.0)
+                self.assertEqual(metric.compute({1}, [2, 1]), 0.0)
+
+    def test_ndcg_rewards_relevant_items_at_earlier_ranks(self):
+        relevant = {1, 2}
+        early = [1, 2, 3]
+        late = [3, 1, 2]
+        for metric_class in (RecallAtK, PrecisionAtK):
+            metric = metric_class(3)
+            with self.subTest(metric=metric.name):
+                self.assertEqual(
+                    metric.compute(relevant, early),
+                    metric.compute(relevant, late),
+                )
+
+        metric = NDCGAtK(3)
+        expected_late = (1 / math.log2(3) + 0.5) / (1 + 1 / math.log2(3))
+        self.assertEqual(metric.compute(relevant, early), 1.0)
+        self.assertAlmostEqual(metric.compute(relevant, late), expected_late)
+        self.assertGreater(metric.compute(relevant, early), metric.compute(relevant, late))
 
     def test_numpy_generator_and_input_preservation(self):
         ranking = np.array([3, 1, 2], dtype=np.int64)
         original = ranking.copy()
-        relevant = (item for item in [1, 1, 2])
-
-        self.assertEqual(
-            RecallAtK(2).compute(relevant, ranking, 4),
-            0.5,
+        expected = (
+            (RecallAtK, 0.5),
+            (NDCGAtK, (1 / math.log2(3)) / (1 + 1 / math.log2(3))),
+            (PrecisionAtK, 0.5),
         )
-        np.testing.assert_array_equal(ranking, original)
+        for metric_class, value in expected:
+            with self.subTest(metric=metric_class.__name__):
+                relevant = (item for item in [1, 1, 2])
+                self.assertAlmostEqual(metric_class(2).compute(relevant, ranking, 4), value)
+                np.testing.assert_array_equal(ranking, original)
+
+        relevant_list = [1, 1, 2]
+        ranked_list = [3, 1, 2]
+        PrecisionAtK(2).compute(relevant_list, ranked_list)
+        self.assertEqual(relevant_list, [1, 1, 2])
+        self.assertEqual(ranked_list, [3, 1, 2])
 
     def test_duplicates_only_rejected_in_top_k(self):
-        for metric in (RecallAtK(2), NDCGAtK(2)):
-            with self.assertRaises(DataValidationError):
-                metric.compute({1}, [1, 1, 2])
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            with self.subTest(metric=metric.name):
+                with self.assertRaises(DataValidationError):
+                    metric.compute({1}, [1, 1, 2])
+                expected = 0.5 if metric_class is PrecisionAtK else 1.0
+                self.assertEqual(metric.compute({1}, [1, 2, 2]), expected)
+                self.assertEqual(metric.compute({1, 2}, [1, 2, 2]), 1.0)
 
-            self.assertEqual(
-                metric.compute({1}, [1, 2, 2]),
-                1.0,
-            )
+    def test_duplicate_ground_truth_is_treated_as_a_set(self):
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            with self.subTest(metric=metric.name):
+                self.assertEqual(
+                    metric.compute([1, 1, 2, 2], [1, 3]),
+                    metric.compute({1, 2}, [1, 3]),
+                )
 
     def test_invalid_cutoffs_ids_shapes_and_ranges(self):
-        for cutoff in (True, 0, -1, 1.5, "2"):
-            with self.subTest(cutoff=cutoff):
-                with self.assertRaises(InvalidParameterError):
-                    RecallAtK(cutoff)
+        for metric_class in self.METRIC_CLASSES:
+            for cutoff in (True, False, np.bool_(True), 0, -1, 1.5, "2", None):
+                with self.subTest(metric=metric_class.__name__, cutoff=cutoff):
+                    with self.assertRaises(InvalidParameterError):
+                        metric_class(cutoff)
 
-        for item in (True, -1, 1.0, "1"):
-            with self.subTest(item=item):
+            metric = metric_class(2)
+            for item in (True, np.bool_(True), -1, 1.0, "1", None, math.nan):
+                with self.subTest(metric=metric.name, item=item):
+                    with self.assertRaises(DataValidationError):
+                        metric.compute({1}, [item])
+                    with self.assertRaises(DataValidationError):
+                        metric.compute([item], [1])
+
+            for ranking in (np.array(1), np.array([[1]])):
+                with self.subTest(metric=metric.name, shape=ranking.shape):
+                    with self.assertRaises(DataValidationError):
+                        metric.compute({1}, ranking)
+
+            with self.subTest(metric=metric.name, case="ground_truth_out_of_range"):
                 with self.assertRaises(DataValidationError):
-                    RecallAtK(2).compute({1}, [item])
+                    metric.compute({2}, [1], 2)
+            with self.subTest(metric=metric.name, case="ranking_out_of_range"):
+                with self.assertRaises(DataValidationError):
+                    metric.compute({1}, [2], 2)
 
-        with self.assertRaises(DataValidationError):
-            RecallAtK(2).compute({1}, np.array([[1]]))
+    def test_invalid_container_types_are_rejected(self):
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            for ranking in ({1, 2}, {1: 1}, "12", b"12", iter([1, 2]), None):
+                with self.subTest(metric=metric.name, ranking=ranking):
+                    with self.assertRaises(TypeError):
+                        metric.compute({1}, ranking)
+            for relevant in ("12", b"12", {1: 1}, 1, None):
+                with self.subTest(metric=metric.name, ground_truth=relevant):
+                    with self.assertRaises(TypeError):
+                        metric.compute(relevant, [1, 2])
 
-        with self.assertRaises(DataValidationError):
-            RecallAtK(2).compute({2}, [1], 2)
+    def test_invalid_catalog_sizes_are_rejected(self):
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            for size in (True, np.bool_(True), -1, 2.0, "2"):
+                with self.subTest(metric=metric.name, size=size):
+                    with self.assertRaises(InvalidParameterError):
+                        metric.compute([], [], size)
 
-        for ranking in ({1, 2}, {1: 1}, "12"):
-            with self.subTest(ranking=ranking):
-                with self.assertRaises(TypeError):
-                    RecallAtK(2).compute({1}, ranking)
+    def test_valid_numpy_ids_and_exclusive_catalog_upper_bound(self):
+        relevant = np.array([0, 2], dtype=np.int64)
+        ranking = np.array([2, 0], dtype=np.int64)
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            with self.subTest(metric=metric.name):
+                self.assertEqual(metric.compute(relevant, ranking, np.int64(3)), 1.0)
+                with self.assertRaises(DataValidationError):
+                    metric.compute(relevant, ranking, 2)
+
+    def test_invalid_data_is_not_hidden_by_empty_truth_or_cutoff(self):
+        for metric_class in self.METRIC_CLASSES:
+            metric = metric_class(2)
+            for relevant, ranking in (([], [1, 1]), ([], [-1]), ({1}, [1, 2, -1])):
+                with self.subTest(metric=metric.name, ranking=ranking):
+                    with self.assertRaises(DataValidationError):
+                        metric.compute(relevant, ranking)
 
 
 class ProtocolTests(unittest.TestCase):

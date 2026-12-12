@@ -1,0 +1,55 @@
+{
+  "schema_version": "benchmark_config/2.0",
+  "run_name": "game_recommender_extended",
+  "data": {
+    "kind": "legacy_prepared",
+    "path": "artifacts/prepared_original"
+  },
+  "models": [
+    {
+      "model_id": "bpr",
+      "display_name": "BPR",
+      "config_version": "1",
+      "mode": "pretrained",
+      "parameters": {},
+      "artifact_path": "artifacts/models/bpr/cpu"
+    },
+    {
+      "model_id": "text_bpr",
+      "display_name": "TextBPR",
+      "config_version": "1",
+      "mode": "pretrained",
+      "parameters": {},
+      "artifact_path": "artifacts/models/text_bpr/cpu"
+    },
+    {
+      "model_id": "cornac_most_pop",
+      "display_name": "CornacMostPop",
+      "config_version": "1",
+      "mode": "train",
+      "parameters": {
+        "random_seed": 42
+      },
+      "artifact_path": null
+    }
+  ],
+  "protocol": {
+    "ks": [5, 10],
+    "ranking_metrics": ["recall", "ndcg", "precision"],
+    "score_metrics": ["auc"],
+    "positive_threshold": 1.0,
+    "exclude_seen": true,
+    "history_policy": "train_validation",
+    "candidate_policy": "full_train_catalog_minus_history",
+    "auc_negative_policy": "catalog_complement",
+    "empty_ground_truth_policy": "skip",
+    "cold_start_policy": "skip"
+  },
+  "evaluation": {
+    "split": "test",
+    "max_users": 0,
+    "user_selection_seed": 42,
+    "cohort_boundaries": [5, 20]
+  },
+  "output_root": "results/benchmark_extended"
+}
