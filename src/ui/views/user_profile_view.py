@@ -43,7 +43,6 @@ def render_user_profile_view(service: UIRecommendationService) -> None:
                     "Mã game": g.item_id,
                     "Tên game": g.title,
                     "Thể loại": ", ".join(g.genres) or "N/A",
-                    "Nhà phát triển": g.developer,
                     "Giá": format_price(g.price, price_currency),
                 }
                 for g in games

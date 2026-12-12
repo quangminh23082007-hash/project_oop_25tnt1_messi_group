@@ -33,7 +33,7 @@ def render_recommendation_card(result: RecommendationResult, *, price_currency: 
         )
         st.markdown(
             f'<div class="meta-text">'
-            f'ID: <code>{result.game_id}</code> | Studio: {result.developer}<br>'
+            f'ID: <code>{result.game_id}</code><br>'
             f'The loai: {genres_str}<br>'
             f'<strong>{price_str}</strong> | Diem phu hop: <code>{result.predicted_score:.4f}</code>'
             f'</div>',
@@ -57,7 +57,7 @@ def render_game_card(game: GameItem, *, price_currency: str | None = "USD") -> N
         )
         st.markdown(
             f'<div class="meta-text">'
-            f'ID: <code>{game.item_id}</code> | Studio: {game.developer}<br>'
+            f'ID: <code>{game.item_id}</code><br>'
             f'The loai: {genres_str}<br>'
             f'<strong>{price_str}</strong>'
             f'</div>',
