@@ -112,15 +112,31 @@ UI có tab **So sánh model**, thông qua capability tùy chọn `UIComparisonSe
 `UIRecommendationService` cũ giữ nguyên. `UIServiceAdapter` chuyển tiếp API mới
 khi backend hỗ trợ; backend cũ báo không hỗ trợ và không hiện nút chạy so sánh.
 
-Demo explicitly registers its two illustrative models and supports user/model/K/filter selection. The BPR/TextBPR flow uses a separate `PretrainedComparisonService` that verifies each bundle's declared data fingerprint, ordered user/item mappings, and interaction history.
-The selected mode's bundle is loaded at startup for single-model tabs. If that bundle is missing or invalid, the UI still opens; single-model actions report that mode as unavailable, while the comparison tab can still use the other bundle. A successfully loaded selected model is reused for comparison.
-Comparison loads the other bundle lazily and records load/metadata failures per model. It chooses the first bundle with valid metadata as its reference; incompatible bundles get their own error, and if no bundle can be verified then none is reported as a successful comparison. Unknown users are rejected against the verified mapping; comparison does not use fallback.
-Declared metadata can establish consistency between bundles, but it cannot prove that a fingerprint itself truthfully describes the original source data. Genre/price filters remain disabled because legacy metadata is unverified. These bundles remain legacy models and are not converted into `BaseRecommender` objects or synthetic datasets.
+Demo explicitly registers its two illustrative models and supports user/model/K/filter selection. The BPR, TextBPR, and LightGCN flow uses a separate `PretrainedComparisonService` that verifies each bundle's declared data fingerprint, ordered user/item mappings, and interaction history.
+The selected mode's bundle is loaded at startup for single-model tabs. If that bundle is missing or invalid, the UI still opens; single-model actions report that mode as unavailable, while the comparison tab can still use other installed bundles. A successfully loaded selected model is reused for comparison.
+Comparison loads the remaining bundles lazily and reports load and metadata failures per model.
+Without an explicit source, selections with mutually incompatible fingerprints, mappings
+or train history report a conflict for each incompatible bundle. The selection order
+has no effect. Set `RECSYS_COMPARISON_DATA_FINGERPRINT` to the expected fingerprint
+from the training manifest to reject a bundle from a different source while serving
+bundles that match it. The mapping and history checks still apply. A compatible model
+can run on its own when another model fails. Users must be mapped in the eligible
+selection, and returned rows must carry the identity of their executing model.
+Declared metadata establishes consistency between bundles. Establishing the original data source
+also requires verifying the training manifest and artifacts. These bundles use the legacy pretrained interface.
+
+Genre filtering uses the bundle catalog's explicit `genres` field. Price filtering uses the shared USD
+catalog at `artifacts/catalog/game_prices.json`, keyed by original game ID. When filtering by genre,
+a model with missing genre metadata returns its own error. The remaining models must agree on the
+games matching the selected genres.
 
 Điểm giữa các model không có chung thang đo. Màn hình này so sánh danh sách đề xuất;
 benchmark Recall/NDCG/AUC trên cùng protocol thuộc luồng Evaluation riêng.
 
-Validate dataset gom history theo user trong một lượt quét interactions, rồi đối chiếu từng user. Độ phức tạp giảm từ O(users x interactions) xuống O(users + interactions); Với InteractionDataset, validator dùng mảng compact, kiểm cặp theo chunk 1 triệu dòng và đối chiếu history từng user; không tạo bản sao Python cho toàn bộ cặp. Dataset theo protocol khác dùng bản gom nhóm có bộ nhớ O(interactions).
+The compact dataset validator checks interaction order, bounds and user offsets in
+chunks. It avoids materializing interaction objects and building per-user history
+copies. Foreign datasets use a packed key/label array to compare their public
+histories with the interaction rows. This still needs O(interactions) extra space.
 
 ## Kiểm chứng
 
@@ -172,8 +188,8 @@ there is no silent fallback to volatile memory. The UI does not automatically en
 account persistence because it has no authentication flow.
 
 The single recommendation view uses an explicit price-filter checkbox. Disabled
-means `None`; enabled with zero means free games only. Unverified pretrained
-price/genre metadata remains disabled.
+means `None`. Enabled with zero means free games only. The UI enables the two filters
+independently based on the metadata available for the current mode.
 
 Tests use package imports and helper modules, with importlib mode configured in
 `pyproject.toml`. Run the complete suite from the repository root using the command
@@ -223,20 +239,23 @@ current-model chart includes only matching checkpoint rows under a verified comm
 cohort, split, candidate policy and user count. Demo services have no installed
 checkpoint identity and do not claim a historical report matches their demo models.
 
-## Optional hard deadlines
+## Comparison deadlines
+
+The installed legacy bundle adapters give each comparison model 60 seconds by
+default, including any wait for an active request on that model. They use the
+loaded weights in the current process. When a request times out, comparison
+returns `ModelTimeoutError` and continues with the remaining models. Python cannot
+interrupt the underlying computation in this mode. The timed-out model keeps its
+execution slot until the operation ends, so later requests cannot accumulate
+extra workers for it.
 
 Set `RECSYS_COMPARISON_TIMEOUT_SECONDS` to a positive finite number before starting
-the app, for example `60`. Restart after changing this setting. The default is unset:
-local models run in-process with shared loaded weights. When enabled, each installed
-legacy bundle executes in a disposable Python process. The deadline includes that
-worker's bundle load and recommendation; on expiry it is killed and reaped, returning
-`ModelTimeoutError` for that model, then comparison continues with the other models.
-It is not implemented as a thread that keeps running after the UI stops waiting.
+the app to choose a hard deadline. This mode executes each model in a disposable
+Python process, includes its checkpoint reload in the deadline, and terminates
+and reaps the process when it expires. It adds startup, disk and RAM costs per
+request. Set the variable to `off` to run without a deadline. Restart after
+changing timeout or source settings. Parent-side loading and verification remain
+startup operations outside the per-model deadline.
 
-Isolation adds process startup, bundle reload and memory costs per model/request.
-Initial parent-side loading/metadata verification remains a startup operation and
-is outside the inference deadline. Custom/injected adapters must provide
-`recommend_with_timeout(user, timeout=..., ...)` with their own cancellable execution;
-otherwise they return a configuration error when a timeout is requested. External
-backends are not yet installed by this project. This option does not turn the local
-application into a distributed task queue.
+Custom adapters can supply their own cancellations through
+`recommend_with_timeout(user, timeout=..., ...)` when a hard deadline is requested.
