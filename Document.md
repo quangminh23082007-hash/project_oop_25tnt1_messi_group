@@ -340,3 +340,47 @@ Trong quá trình xử lý và thiết kế theo Contracts v1, data layer có m�
   * Đã sửa `_ROOT = Path(__file__).resolve().parents[2]` và đồng bộ mặc định `--min-reviews-per-game = 5` trong `data_layer.py`.
 * **Định dạng ngày.** `post_date` dạng `20-Jul-15`, `7/20/2015`, `2015-07-20`, `May 14, 2020` đều đọc được; ngày không có năm (ví dụ `"May 14"`) sẽ trả về `0` thay vì tự đoán năm.
 * **Liên hệ.** Gặp lỗi liên quan dữ liệu hoặc cần đối chiếu `data_report.json`, gửi nguyên thông báo lỗi và đường dẫn file cho Member 1.
+
+## 12. Mở rộng Phase 2 theo Contracts Extension v2.1
+
+Tầng Data đã được mở rộng tương thích với bộ hợp đồng chung `src/contracts/extensions.py` (`dataset_bundle/2.0` và `review_selection/2.1`), đồng thời giữ nguyên toàn bộ API Phase 1 (`prepare()`, `export_artifacts()`, `main() -> DatasetSplits`).
+
+### 12.1. Nguồn Contracts và Tính bất biến nguồn
+* Mọi DTO dùng chung (`DatasetBundle`, `DatasetManifest`, `SourceArtifact`, `ArtifactRef`, `ReviewQualityConfig`, `ReviewEvidence`, `ReviewQualityReport`, `ReviewDecision`, `ReviewSelection`) được import trực tiếp từ `src/contracts/extensions.py`.
+* Đường dữ liệu nguồn cho Phase 2 **không lọc phá hủy review gốc** ở bước ingest/prepare: `train.iter_reviews()`, `train.review_fingerprint`, `interactions`, `mapping` giữ nguyên giữa chế độ quality `off` và `on`.
+* Lọc chất lượng văn bản chỉ tạo **derived artifact (`ReviewSelection`)** giữ đúng `ReviewRecord` nguyên bản (không sửa/cắt chuỗi `ReviewRecord.text`).
+
+### 12.2. Event Association & Dedup
+* `ingest.py` xuất thêm cột `event_id` (định danh sự kiện ổn định theo từng file/dòng) và `playtime_minutes` (nullable `float64`, chỉ chuyển đổi khi khai báo tường minh `--playtime-unit {hours,minutes}`, không tự suy đoán đơn vị và không biến thiếu/lỗi thành `0`).
+* `ParquetDataLoader.load_interactions_with_events()` và `load_review_texts_by_event()` giữ đúng liên kết `(rating, timestamp, text, playtime_minutes)` theo `event_id`, không mượn `playtime` hay `text` từ bản ghi trùng khác.
+* `DataPipeline` hỗ trợ `dedup_strategy` gồm `first` (mặc định), `latest`, `prefer_text`, `best_review`. Chế độ `best_review` chỉ cho phép khi nguồn có `event_id` (từ chối rõ bằng `DataValidationError` nếu gặp duplicate ở nguồn pair-level).
+
+### 12.3. API Native DatasetBundle (`src/data/artifacts.py` & `src/data/pipeline.py`)
+* `DataPipeline.prepare_bundle(..., output_dir=Path(...)) -> DatasetBundle`: xuất đầy đủ bộ payload canonical (`manifest.json`, `mapping.json`, `catalog.jsonl`, `game_stats.jsonl`, `catalog_metadata.json`, `train/validation/test.jsonl`, `train/validation/test_reviews.jsonl`, `dataset_report.json`, và `review_evidence.jsonl` khi có evidence).
+* `load_dataset_bundle(manifest_path: Path) -> DatasetBundle` và `validate_dataset_bundle(bundle: DatasetBundle) -> None`: xác minh checksum thực tế, path traversal/symlink, `bundle_fingerprint`, `catalog_fingerprint`, thứ tự `(user_id, item_id)` và tính lại native fingerprint ABI (`numpy_i8_f8_little_endian_v1`).
+
+### 12.4. API Review Quality Selection (`src/data/review_quality.py`)
+* `validate_review_quality_config(train_dataset, config, *, evidence=(), dataset_manifest=None)` (preflight không ghi file).
+* `select_train_reviews(train_dataset, config, *, evidence=(), dataset_manifest=None) -> ReviewSelection`: kiểm tra `min_text_chars` theo `len(review.text.strip())`, spam rule đã đăng ký (`heuristic_spam_v1@1.0.0`), `min_playtime_minutes` (phút) và `missing_playtime_policy` (`error` / `keep` / `drop`). Xuất đủ `decisions` theo thứ tự `(item_id, user_id)` với 4 lý do chuẩn (`too_short`, `spam`, `low_playtime`, `playtime_missing`).
+* `save_review_selection(selection, *, artifact_store_root: Path) -> Path` và `load_review_selection(manifest_path: Path, train_dataset: InteractionDataset) -> ReviewSelection`: lưu/nạp tại `<artifact_store_root>/review_selections/<selection_fingerprint>/` (`selection_manifest.json`, `selection.jsonl`, `evidence.jsonl`, `decisions.jsonl`).
+* `validate_review_availability(...)` và hook `load_train_review_evidence(context: DatasetBundle)`.
+* Hai preset đề xuất `standard_review_quality_config()` (30 phút, `keep`) và `strict_review_quality_config()` (60 phút, `drop`) trả về shared `ReviewQualityConfig`.
+
+### 12.5. Lệnh chạy Phase 2 & Kiểm thử
+```powershell
+# Tạo native DatasetBundle nguồn và xuất ReviewSelection dẫn xuất
+python -X utf8 -B -m src.data.data_layer `
+  --data-dir ./data/processed `
+  --reviews-path ./data/processed/reviews.csv `
+  --bundle-dir ./artifacts/native_bundle `
+  --artifact-store-root ./artifacts/store `
+  --review-quality standard `
+  --playtime-unit hours --playtime-basis at_review
+
+# Chạy toàn bộ bộ kiểm thử Data Phase 1 & Phase 2
+python -X utf8 -B -m src.data.test_data_layer
+python -X utf8 -B -m unittest discover -s tests -p "test_review_quality.py" -v
+python -X utf8 -B -m unittest discover -s tests -p "test_dataset_artifacts.py" -v
+python -X utf8 -B -m unittest discover -s tests -p "test_review_selection.py" -v
+python -X utf8 -B -m unittest discover -s tests -p "test_data_evaluation_integration.py" -v
+```

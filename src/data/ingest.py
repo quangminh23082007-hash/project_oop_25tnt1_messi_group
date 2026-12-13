@@ -18,10 +18,10 @@ from src.contracts.exceptions import DataValidationError, EmptyDatasetError
 from src.data.entities import GameItem, GameStats
 from src.data.loader import read_game_catalog, read_games_json
 from src.data.review_quality import (
-    ReviewQualityConfig,
-    ReviewQualityFilter,
-    ReviewQualityStats,
-    resolve_review_filter,
+    LegacyReviewQualityConfig,
+    LegacyReviewQualityFilter,
+    LegacyReviewQualityStats,
+    resolve_legacy_review_filter,
 )
 
 csv.field_size_limit(min(2**31 - 1, 2_147_483_647))
@@ -76,6 +76,17 @@ def _resolve_review_columns(header: List[str]) -> Dict[str, str]:
 
 def _numeric(series: pd.Series) -> pd.Series:
     return pd.to_numeric(series, errors="coerce").fillna(0.0).clip(lower=0.0)
+
+
+def _nullable_playtime_minutes(series: pd.Series, unit: Optional[str]) -> pd.Series:
+    """Chuẩn hóa playtime sang phút (nullable float64); thiếu/không hợp lệ/không rõ đơn vị -> NaN."""
+    if unit not in ("hours", "minutes"):
+        return pd.Series([np.nan] * len(series), index=series.index, dtype="float64")
+    raw = pd.to_numeric(series, errors="coerce")
+    valid = raw.notna() & np.isfinite(raw.to_numpy(dtype="float64", na_value=np.nan)) & raw.ge(0.0)
+    factor = 60.0 if unit == "hours" else 1.0
+    out = raw.where(valid, np.nan) * factor
+    return out.astype("float64")
 
 
 _HAS_YEAR = r"\d{4}|[-/ ]\d{2}$"  # có năm 4 chữ số, hoặc năm 2 chữ số ở cuối (20-Jul-15)
@@ -134,6 +145,8 @@ class _InteractionWriter:
             ("playtime", pa.float64()),
             ("helpfulness", pa.float64()),
             ("timestamp", pa.int64()),
+            ("event_id", pa.string()),
+            ("playtime_minutes", pa.float64()),
         ]
     )
 
@@ -216,7 +229,9 @@ def build_parquet_from_raw(
     min_interactions_per_user: int = 1,
     only_games_with_reviews: bool = True,
     include_reviews: bool = True,
-    review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
+    review_filter: Optional[Union[LegacyReviewQualityFilter, LegacyReviewQualityConfig]] = None,
+    playtime_source_unit: Optional[str] = None,
+    playtime_basis: str = "unknown",
     chunksize: int = 200_000,
     verbose: bool = True,
 ) -> Tuple[Path, Path]:
@@ -231,9 +246,17 @@ def build_parquet_from_raw(
     Bỏ game không có trong games.json, file có ít đánh giá hơn ngưỡng, dòng thiếu user hoặc nhãn lạ.
     Ghi file tạm rồi đổi tên khi xong.
     """
+    if playtime_source_unit is not None and playtime_source_unit not in ("hours", "minutes"):
+        raise DataValidationError(
+            f"playtime_source_unit phải là 'hours', 'minutes' hoặc None, nhận {playtime_source_unit!r}."
+        )
+    if playtime_basis not in ("at_review", "snapshot", "unknown"):
+        raise DataValidationError(
+            f"playtime_basis phải là 'at_review', 'snapshot' hoặc 'unknown', nhận {playtime_basis!r}."
+        )
     log = print if verbose else (lambda *args, **kwargs: None)
-    active_filter = resolve_review_filter(review_filter)
-    quality_stats = ReviewQualityStats() if active_filter is not None else None
+    active_filter = resolve_legacy_review_filter(review_filter)
+    quality_stats = LegacyReviewQualityStats() if active_filter is not None else None
 
     if games_json is None or reviews_dir is None:
         found_games, found_reviews = find_raw_data(raw_dir)
@@ -311,7 +334,7 @@ def build_parquet_from_raw(
         if include_reviews:
             review_handle = open(review_stage_path, "w", encoding="utf-8", newline="")
             review_writer = csv.writer(review_handle)
-            review_writer.writerow(["user_id", "game_id", "review"])
+            review_writer.writerow(["user_id", "game_id", "review", "event_id"])
 
         for index, (item_id, path) in enumerate(files, 1):
             try:
@@ -331,7 +354,10 @@ def build_parquet_from_raw(
                     encoding="utf-8",
                     encoding_errors="replace",
                 )
+                file_row_offset = 0
                 for chunk in reader:
+                    raw_row_indices = [file_row_offset + idx for idx in range(len(chunk))]
+                    file_row_offset += len(chunk)
                     users = chunk[columns["user_id"]].str.strip()
                     recommend_text = chunk[columns["recommended"]].str.strip().str.lower()
                     valid_recommend = recommend_text.isin((_RECOMMENDED, _NOT_RECOMMENDED))
@@ -340,6 +366,12 @@ def build_parquet_from_raw(
                     bad_recommend += int((~valid_recommend & (users != "")).sum())
 
                     keep = (users != "") & valid_recommend
+                    keep_list = keep.tolist()
+                    event_ids = [
+                        f"{path.name}:{row_idx}"
+                        for row_idx, flag in zip(raw_row_indices, keep_list)
+                        if flag
+                    ]
                     chunk, users, recommend_text = chunk[keep], users[keep], recommend_text[keep]
                     if chunk.empty:
                         continue
@@ -348,6 +380,11 @@ def build_parquet_from_raw(
                     has_helpfulness = "helpfulness" in columns
                     playtimes = _numeric(chunk[columns["playtime"]]) if has_playtime else pd.Series(
                         0.0, index=chunk.index, dtype="float64"
+                    )
+                    playtime_minutes = (
+                        _nullable_playtime_minutes(chunk[columns["playtime"]], playtime_source_unit)
+                        if has_playtime
+                        else pd.Series([np.nan] * len(chunk), index=chunk.index, dtype="float64")
                     )
                     helpfulness = (
                         _numeric(chunk[columns["helpfulness"]])
@@ -374,8 +411,8 @@ def build_parquet_from_raw(
                     review_count += sum(1 for t in texts if t is not None)
                     if review_writer is not None:
                         review_writer.writerows(
-                            (user, item_id, text)
-                            for user, text in zip(users.tolist(), texts)
+                            (user, item_id, text, ev_id)
+                            for user, text, ev_id in zip(users.tolist(), texts, event_ids)
                             if text is not None
                         )
 
@@ -393,6 +430,8 @@ def build_parquet_from_raw(
                             "playtime": playtimes,
                             "helpfulness": helpfulness,
                             "timestamp": timestamps,
+                            "event_id": event_ids,
+                            "playtime_minutes": playtime_minutes,
                         }
                     )
                     pass1_writer.add(frame)
@@ -439,7 +478,7 @@ def build_parquet_from_raw(
             if second_pass:
                 with open(temporary(reviews_path), "w", encoding="utf-8", newline="") as output:
                     writer = csv.writer(output)
-                    writer.writerow(["user_id", "game_id", "review"])
+                    writer.writerow(["user_id", "game_id", "review", "event_id"])
                     with open(review_stage_path, "r", encoding="utf-8", newline="") as source:
                         reader = csv.reader(source)
                         next(reader, None)
@@ -469,6 +508,9 @@ def build_parquet_from_raw(
             "min_interactions_per_user": min_interactions_per_user,
             "timestamp_unit": "milliseconds_utc",
             "user_id_source": "display_name",
+            "playtime_source_unit": playtime_source_unit,
+            "playtime_basis": playtime_basis,
+            "event_association": "event_id",
         }
         if quality_stats is not None:
             report_payload["review_quality"] = quality_stats.to_dict()

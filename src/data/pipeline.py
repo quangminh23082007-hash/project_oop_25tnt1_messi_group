@@ -21,26 +21,31 @@ import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from src.contracts.dto import DatasetSplits
 from src.contracts.exceptions import (
+    ConfigurationError,
+    DataValidationError,
     EmptyDatasetError,
     InvalidParameterError,
     UnknownItemError,
     UnknownUserError,
 )
-from src.data.dataset import Catalog, IdMapper, InteractionDataset
-from src.data.loader import ParquetDataLoader
-from src.data.review_quality import (
-    ReviewQualityConfig,
-    ReviewQualityFilter,
-    ReviewQualityStats,
-    resolve_review_filter,
+from src.data.artifacts import (
+    NATIVE_FINGERPRINT_ABI,
+    _ext,
+    build_dataset_bundle,
+    file_sha256_and_size,
 )
+from src.data.dataset import Catalog, IdMapper, InteractionDataset
+from src.data.loader import InteractionEventMetadata, ParquetDataLoader
+from src.data.review_quality import compute_review_quality_score
+
+if TYPE_CHECKING:
+    from src.contracts.extensions import DatasetBundle, ReviewEvidence, SourceArtifact, TemporalSplitSpec
 
 MIN_INTERACTIONS_TO_SPLIT = 3
 SPLIT_NAMES = ("train", "validation", "test")
@@ -95,7 +100,6 @@ class DataPipeline:
         *,
         price_currency: str = "unspecified",
         user_id_source: str = "display_name",
-        review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
         dedup_strategy: str = "first",
     ) -> None:
         if dedup_strategy not in DEDUP_STRATEGIES:
@@ -105,7 +109,6 @@ class DataPipeline:
         self._loader = loader if loader is not None else ParquetDataLoader()
         self._price_currency = price_currency
         self._user_id_source = user_id_source
-        self._review_filter = resolve_review_filter(review_filter)
         self._dedup_strategy = dedup_strategy
 
     # ------------------------------------------------------------------ prepare
@@ -117,11 +120,152 @@ class DataPipeline:
         *,
         reviews_path: Optional[str] = None,
         split_config: Optional[SplitConfig] = None,
-        review_filter: Optional[Union[ReviewQualityFilter, ReviewQualityConfig]] = None,
         dedup_strategy: Optional[str] = None,
     ) -> DatasetSplits:
+        splits, _ = self._prepare_with_evidence(
+            games_path,
+            interactions_path,
+            reviews_path=reviews_path,
+            split_config=split_config,
+            dedup_strategy=dedup_strategy,
+        )
+        return splits
+
+    def prepare_bundle(
+        self,
+        games_path: str,
+        interactions_path: str,
+        *,
+        reviews_path: Optional[str] = None,
+        split_config: Optional[SplitConfig] = None,
+        temporal_spec: Optional[TemporalSplitSpec] = None,
+        output_dir: Optional[Path] = None,
+        dedup_strategy: Optional[str] = None,
+        playtime_source_unit: Optional[str] = None,
+        playtime_basis: str = "unknown",
+    ) -> DatasetBundle:
+        """Chuẩn bị native DatasetBundle theo Contracts Extension v2.1."""
+        ext = _ext()
         config = split_config if split_config is not None else SplitConfig()
-        active_filter = resolve_review_filter(review_filter) if review_filter is not None else self._review_filter
+        if temporal_spec is not None:
+            if not isinstance(temporal_spec, ext.TemporalSplitSpec):
+                raise ConfigurationError("temporal_spec phải là shared TemporalSplitSpec.")
+            if config.strategy != "temporal":
+                raise ConfigurationError("temporal_spec chỉ dùng khi SplitConfig.strategy='temporal'.")
+            raise ConfigurationError(
+                "Strict temporal với TemporalSplitSpec chưa được hỗ trợ đầy đủ trong DataPipeline; "
+                "không tự gán availability_verified=True."
+            )
+        if playtime_source_unit is not None and playtime_source_unit not in ("hours", "minutes"):
+            raise ConfigurationError(
+                f"playtime_source_unit phải là 'hours', 'minutes' hoặc None, nhận {playtime_source_unit!r}."
+            )
+        if playtime_basis not in ("at_review", "snapshot", "unknown"):
+            raise ConfigurationError(
+                f"playtime_basis phải là 'at_review', 'snapshot' hoặc 'unknown', nhận {playtime_basis!r}."
+            )
+
+        active_dedup = self._dedup_strategy if dedup_strategy is None else dedup_strategy
+        splits, train_event_rows = self._prepare_with_evidence(
+            games_path,
+            interactions_path,
+            reviews_path=reviews_path,
+            split_config=config,
+            dedup_strategy=active_dedup,
+            playtime_source_unit=playtime_source_unit,
+        )
+
+        g_path = Path(games_path)
+        i_path = Path(interactions_path)
+        g_sha, g_size = file_sha256_and_size(g_path)
+        i_sha, i_size = file_sha256_and_size(i_path)
+        sources: List[SourceArtifact] = [
+            ext.SourceArtifact("games", "catalog_source", g_sha, g_size, str(g_path)),
+            ext.SourceArtifact("interactions", "interactions_source", i_sha, i_size, str(i_path)),
+        ]
+        if reviews_path is not None:
+            r_path = Path(reviews_path)
+            r_sha, r_size = file_sha256_and_size(r_path)
+            sources.append(ext.SourceArtifact("reviews", "reviews_source", r_sha, r_size, str(r_path)))
+
+        # Tự suy ra đơn vị playtime đã khai báo từ ingest_report.json nếu caller không truyền
+        ingest_info = splits.report.get("rows", {}).get("ingest_report") or {}
+        resolved_unit = playtime_source_unit or ingest_info.get("playtime_source_unit")
+        resolved_basis = (
+            playtime_basis
+            if playtime_basis != "unknown"
+            else str(ingest_info.get("playtime_basis", "unknown"))
+        )
+        if resolved_basis not in ("at_review", "snapshot", "unknown"):
+            resolved_basis = "unknown"
+
+        evidences: List[ReviewEvidence] = []
+        for user_idx, item_idx, ts_ms, meta in train_event_rows:
+            if meta.event_id is None:
+                continue
+            pt_min = meta.playtime_minutes
+            evidences.append(
+                ext.ReviewEvidence(
+                    user_id=user_idx,
+                    item_id=item_idx,
+                    source_event_id=meta.event_id,
+                    source_artifact_sha256=i_sha,
+                    review_timestamp_ms=ts_ms,
+                    playtime_minutes=pt_min,
+                    playtime_source_field="playtime_minutes" if pt_min is not None else None,
+                    playtime_source_unit=(resolved_unit or "minutes") if pt_min is not None else None,
+                    playtime_basis=resolved_basis,  # type: ignore[arg-type]
+                    playtime_available_at_ms=ts_ms if resolved_basis == "at_review" else 0,
+                )
+            )
+
+        review_alignment = (
+            "event_id_exact_match"
+            if splits.report["text"].get("event_association") == "event_id"
+            else ("pair_level_unverified" if reviews_path is not None else "no_reviews_supplied")
+        )
+        preprocessing_spec = {
+            "label_policy": "binary_recommended_true_1_false_0",
+            "id_normalization": "strip_whitespace_preserve_case",
+            "dedup_policy": f"dedup_{active_dedup}_per_user_item",
+            "input_order": "source_row_order_stable",
+            "timestamp_source": ["timestamp", "post_date"],
+            "timestamp_conversion": "unix_ms_utc_zero_unknown",
+            "review_alignment": review_alignment,
+            "mapping_filter": "fit_train_freeze_exclude_unmapped_positive_users",
+            "native_fingerprint_abi": NATIVE_FINGERPRINT_ABI,
+        }
+        split_spec = {
+            "strategy": config.strategy,
+            "scope": "per_user",
+            "val_ratio": float(config.val_ratio),
+            "test_ratio": float(config.test_ratio),
+            "split_seed": int(config.random_state),
+            "min_interactions": MIN_INTERACTIONS_TO_SPLIT,
+            "split_size_rule": "val=max(1,floor(val_ratio*n)), test=max(1,floor(test_ratio*n)), train=rest",
+            "temporal": ext.to_jsonable(temporal_spec) if temporal_spec is not None else None,
+        }
+
+        return build_dataset_bundle(
+            splits,
+            source_artifacts=sources,
+            preprocessing_spec=preprocessing_spec,
+            split_spec=split_spec,
+            review_evidence=evidences,
+            output_dir=output_dir,
+        )
+
+    def _prepare_with_evidence(
+        self,
+        games_path: str,
+        interactions_path: str,
+        *,
+        reviews_path: Optional[str] = None,
+        split_config: Optional[SplitConfig] = None,
+        dedup_strategy: Optional[str] = None,
+        playtime_source_unit: Optional[str] = None,
+    ) -> Tuple[DatasetSplits, List[Tuple[int, int, int, InteractionEventMetadata]]]:
+        config = split_config if split_config is not None else SplitConfig()
         active_dedup = self._dedup_strategy if dedup_strategy is None else dedup_strategy
         if active_dedup not in DEDUP_STRATEGIES:
             raise InvalidParameterError(
@@ -129,18 +273,30 @@ class DataPipeline:
             )
 
         games, game_stats = self._loader.load_catalog(str(games_path))
-        records = self._loader.load_interactions(str(interactions_path))
+        if hasattr(self._loader, "load_interactions_with_events"):
+            records, event_metas, has_inter_events = self._loader.load_interactions_with_events(
+                str(interactions_path),
+                playtime_source_unit=playtime_source_unit,
+            )
+        else:
+            records = self._loader.load_interactions(str(interactions_path))
+            event_metas = [InteractionEventMetadata() for _ in records]
+            has_inter_events = False
         load_stats = dict(self._loader.load_stats)
 
-        external: Dict[Tuple[str, str], str] = {}
+        external_by_event: Optional[Dict[str, str]] = None
+        external_by_pair: Dict[Tuple[str, str], str] = {}
         external_stats: Dict[str, int] = {}
+        has_event_association = False
         if reviews_path:
-            if active_filter is not None:
-                external, external_stats = self._loader.load_review_texts(
-                    str(reviews_path), review_filter=active_filter
-                )
-            else:
-                external, external_stats = self._loader.load_review_texts(str(reviews_path))
+            if has_inter_events and hasattr(self._loader, "load_review_texts_by_event"):
+                by_event, ev_stats = self._loader.load_review_texts_by_event(str(reviews_path))
+                if by_event is not None:
+                    external_by_event = by_event
+                    external_stats = ev_stats
+                    has_event_association = True
+            if external_by_event is None:
+                external_by_pair, external_stats = self._loader.load_review_texts(str(reviews_path))
 
         # --- mảng theo mã thô (mã tăng dần = id thô tăng dần, nên thứ tự xác định)
         user_raw = sorted({r.user_id for r in records})
@@ -152,50 +308,44 @@ class DataPipeline:
         i_arr = np.fromiter((item_code[r.item_id] for r in records), dtype=np.int64, count=n_rows)
         rating = np.fromiter((r.rating for r in records), dtype=np.float64, count=n_rows)
         stamp = np.fromiter((r.timestamp for r in records), dtype=np.int64, count=n_rows)
+
         texts: List[Optional[str]] = [None] * n_rows
         text_from_file = 0
-        if external:
+        if external_by_event is not None:
+            for pos, meta in enumerate(event_metas):
+                if meta.event_id is not None:
+                    found = external_by_event.get(meta.event_id)
+                    if found is not None:
+                        texts[pos] = found
+                        text_from_file += 1
+        elif external_by_pair:
             for pos, record in enumerate(records):
-                found = external.get((record.user_id, record.item_id))
+                found = external_by_pair.get((record.user_id, record.item_id))
                 if found is not None:
                     texts[pos] = found
                     text_from_file += 1
         rows_with_text_before_dedup = sum(1 for t in texts if t is not None)
 
-        quality_stats: Optional[ReviewQualityStats] = None
-        text_scores = np.full(n_rows, -1.0, dtype=np.float64)
-        needs_interaction_signals = (
-            active_filter is not None
-            and (active_filter.config.min_playtime > 0.0 or active_filter.config.min_helpfulness > 0.0)
-        ) or active_dedup == "best_review"
-        interaction_signals: Dict[Tuple[str, str], Tuple[Optional[float], Optional[float]]] = {}
-        if needs_interaction_signals and texts and any(t is not None for t in texts):
-            interaction_signals = self._load_interaction_signals(Path(interactions_path))
-
-        if active_filter is not None and any(t is not None for t in texts):
-            quality_stats = ReviewQualityStats()
-            for pos, (record, raw_text) in enumerate(zip(records, texts)):
-                if raw_text is None:
-                    continue
-                pt, hf = interaction_signals.get((record.user_id, record.item_id), (None, None))
-                decision = active_filter.evaluate(raw_text, playtime=pt, helpfulness=hf)
-                quality_stats.record(decision)
-                texts[pos] = decision.text
-                if decision.accepted:
-                    text_scores[pos] = decision.quality_score
-        elif active_dedup == "best_review":
-            scorer = ReviewQualityFilter()
-            for pos, (record, raw_text) in enumerate(zip(records, texts)):
-                if raw_text is None:
-                    continue
-                pt, hf = interaction_signals.get((record.user_id, record.item_id), (None, None))
-                decision = scorer.evaluate(raw_text, playtime=pt, helpfulness=hf)
-                if decision.accepted:
-                    text_scores[pos] = decision.quality_score
-
-        # --- dedup theo (user, item)
+        # --- dedup theo (user, item) gắn đúng sự kiện
         stride = max(len(item_raw), 1)
         keys = u_arr * stride + i_arr
+        has_duplicates = len(np.unique(keys)) < n_rows
+        if active_dedup == "best_review" and has_duplicates and not has_event_association:
+            raise DataValidationError(
+                "dedup_strategy='best_review' yêu cầu nguồn có event_id để gắn đúng review và playtime "
+                "theo từng sự kiện khi có cặp trùng; không chấp nhận ghép mức cặp (pair-level)."
+            )
+
+        text_scores = np.full(n_rows, -1.0, dtype=np.float64)
+        if active_dedup == "best_review":
+            for pos, (raw_text, meta) in enumerate(zip(texts, event_metas)):
+                if raw_text is not None:
+                    text_scores[pos] = compute_review_quality_score(
+                        raw_text,
+                        playtime_minutes=meta.playtime_minutes,
+                        helpfulness=meta.helpfulness,
+                    )
+
         order = self._dedup_order(keys, stamp, texts, text_scores, active_dedup)
         sorted_keys = keys[order]
         is_first = np.ones(n_rows, dtype=bool)
@@ -207,8 +357,10 @@ class DataPipeline:
         )
         keep = order[is_first]  # đã sắp tăng theo (user, item)
         duplicate_rows = n_rows - len(keep)
+        keep_list = keep.tolist()
         u_arr, i_arr, rating, stamp = u_arr[keep], i_arr[keep], rating[keep], stamp[keep]
-        texts = [texts[p] for p in keep.tolist()]
+        texts = [texts[p] for p in keep_list]
+        kept_metas = [event_metas[p] for p in keep_list]
         n_pairs = len(keep)
         rows_with_text = sum(1 for t in texts if t is not None)
 
@@ -256,10 +408,14 @@ class DataPipeline:
             kept_rows = rows[keep_mask]
             ku, ki = mu[keep_mask], mi[keep_mask]
             dataset_texts: Dict[int, str] = {}
+            if name == "train":
+                train_event_rows: List[Tuple[int, int, int, InteractionEventMetadata]] = []
             for pos, user_idx, item_idx in zip(kept_rows.tolist(), ku.tolist(), ki.tolist()):
                 text = text_array[pos]
                 if text is not None:
                     dataset_texts[user_idx * new_stride + item_idx] = text
+                    if name == "train":
+                        train_event_rows.append((user_idx, item_idx, int(stamp[pos]), kept_metas[pos]))
             text_lost_to_mapping[name] = int(
                 sum(1 for pos in rows[~keep_mask].tolist() if text_array[pos] is not None)
             )
@@ -303,56 +459,14 @@ class DataPipeline:
             ),
             interactions_path=Path(interactions_path),
             dedup_strategy=active_dedup,
-            quality_stats=quality_stats,
+            event_association="event_id" if has_event_association else "pair_level",
         )
-        return DatasetSplits(
+        splits = DatasetSplits(
             train=datasets["train"], validation=datasets["validation"], test=datasets["test"], report=report
         )
+        return splits, train_event_rows
 
     # ----------------------------------------------------------------- nội bộ
-
-    @staticmethod
-    def _load_interaction_signals(
-        interactions_path: Path,
-    ) -> Dict[Tuple[str, str], Tuple[Optional[float], Optional[float]]]:
-        """Đọc playtime và helpfulness từ interactions.parquet nếu có (phục vụ lọc review)."""
-        if interactions_path.suffix.lower() != ".parquet" or not interactions_path.is_file():
-            return {}
-        try:
-            pq_file = pq.ParquetFile(interactions_path)
-            names = set(pq_file.schema.names)
-        except Exception:
-            return {}
-        user_col = "user_id" if "user_id" in names else ("user" if "user" in names else None)
-        item_col = "item_id" if "item_id" in names else ("game_id" if "game_id" in names else None)
-        if not user_col or not item_col or ("playtime" not in names and "helpfulness" not in names):
-            return {}
-        cols = [user_col, item_col]
-        if "playtime" in names:
-            cols.append("playtime")
-        if "helpfulness" in names:
-            cols.append("helpfulness")
-        signals: Dict[Tuple[str, str], Tuple[Optional[float], Optional[float]]] = {}
-        for batch in pq_file.iter_batches(batch_size=500_000, columns=cols):
-            payload = {name: batch[name].to_pylist() for name in cols}
-            users = payload[user_col]
-            items = payload[item_col]
-            pts = payload.get("playtime")
-            hfs = payload.get("helpfulness")
-            for idx, (u, i) in enumerate(zip(users, items)):
-                if u is None or i is None:
-                    continue
-                key = (str(u).strip(), str(i).strip())
-                if not key[0] or not key[1]:
-                    continue
-                pt = float(pts[idx]) if pts is not None and pts[idx] is not None else None
-                hf = float(hfs[idx]) if hfs is not None and hfs[idx] is not None else None
-                prev = signals.get(key)
-                rank = (-1.0 if pt is None else pt, -1.0 if hf is None else hf)
-                prev_rank = (-1.0 if prev is None or prev[0] is None else prev[0], -1.0 if prev is None or prev[1] is None else prev[1])
-                if prev is None or rank > prev_rank:
-                    signals[key] = (pt, hf)
-        return signals
 
     @staticmethod
     def _dedup_order(
@@ -422,7 +536,7 @@ class DataPipeline:
         item_has_text_train: int,
         interactions_path: Path,
         dedup_strategy: str = "first",
-        quality_stats: Optional[ReviewQualityStats] = None,
+        event_association: str = "pair_level",
     ) -> Dict[str, Any]:
         n_pairs, duplicate_rows, conflicting_pairs = n_rows_pairs
         text_before_dedup, text_after_dedup, lost_to_mapping = text_counts
@@ -499,7 +613,7 @@ class DataPipeline:
                 "rows_with_text_in_source": load_stats.get("rows_with_text", 0),
                 "rows_with_text_from_reviews_path": text_from_file,
                 "reviews_path_stats": external_stats or None,
-                "quality_filter_stats": quality_stats.to_dict() if quality_stats is not None else None,
+                "event_association": event_association,
                 "pairs_with_text_after_dedup": text_after_dedup,
                 "pairs_missing_or_blank_text": n_pairs - text_after_dedup,
                 "text_dropped_by_dedup": text_before_dedup - text_after_dedup,
@@ -609,4 +723,4 @@ class DataPipeline:
         return manifest
 
 
-__all__ = ["DataPipeline", "SplitConfig"]
+__all__ = ["DEDUP_STRATEGIES", "DataPipeline", "SplitConfig"]
