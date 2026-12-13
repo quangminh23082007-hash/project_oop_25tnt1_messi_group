@@ -575,6 +575,12 @@ class RecommendationService:
 
         return results
 
+    def get_user_feedback(self, raw_user_id: str) -> dict[str, bool]:
+        self._ensure_ready()
+        user = self._user_idx(validate_id(raw_user_id, "raw_user_id"))
+        positive = self._positive_items(user)
+        return {self._raw_item_id(item): item in positive for item in self._seen_items(user)}
+
     def get_user_played_games(self, raw_user_id: str) -> List[GameItem]:
         self._ensure_ready()
         user_idx = self._user_idx(validate_id(raw_user_id, "raw_user_id"))

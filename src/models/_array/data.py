@@ -43,7 +43,7 @@ def fingerprint(mapping, arrays):
         arr = np.ascontiguousarray(arrays[name], dtype="<i8")
         digest.update(name.encode())
         digest.update(str(arr.shape).encode())
-        digest.update(arr.tobytes())
+        digest.update(arr.reshape(-1).view(np.uint8))
     return digest.hexdigest()
 
 
