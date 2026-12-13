@@ -18,6 +18,7 @@ import numpy as np
 from src.contracts.exceptions import ConfigurationError
 from src.pretrained_catalog import PRETRAINED_MODELS, PretrainedModelSpec
 from src.service.backend_access import legacy_serving_fields
+from src.service.prepared_feedback import prepared_feedback
 from src.service.pretrained import PretrainedServiceFacade
 from src.service.pretrained_comparison import (
     PretrainedComparisonMetadata, PretrainedComparisonService, _OwnedBundleMetadata,
@@ -286,6 +287,10 @@ def create_real_service(model_kind: str = "bpr") -> UIServiceAdapter:
         comparison_model_names=tuple(spec.display_name for spec in PRETRAINED_MODELS.values()),
         unavailable_reason=unavailable_reason,
         benchmark_identity_provider=installed_benchmark_identities,
+        feedback_provider=lambda user: prepared_feedback(
+            PROJECT_ROOT / "artifacts" / "prepared_original",
+            getattr(facade, "provenance", {}).get("data_fingerprint"), user,
+        ),
     )
 
 

@@ -22,8 +22,10 @@ class UIServiceAdapter:
         comparison_model_names: Sequence[str] = (),
         unavailable_reason: Optional[str] = None,
         benchmark_identity_provider=None,
+        feedback_provider: Optional[Callable[[str], dict[str, bool]]] = None,
     ) -> None:
         self._benchmark_identity_provider = benchmark_identity_provider
+        self._feedback_provider = feedback_provider
         self._service = service
         self.mode = mode
         self._supports_catalog_filters = supports_catalog_filters
@@ -91,6 +93,19 @@ class UIServiceAdapter:
         if self._comparison_service_factory is not None:
             return self._comparison_model_names
         return tuple(self._service.available_models)
+
+    def get_catalog_options(self) -> dict[str, str]:
+        service = self._require_service()
+        if not hasattr(self, "_catalog_options"):
+            self._catalog_options = {
+                gid: f"{service.get_game_details(gid).title} · {gid}"
+                for gid in service.get_available_game_ids()
+            }
+        return self._catalog_options
+
+    def get_user_feedback(self, raw_user_id: str) -> dict[str, bool]:
+        provider = self._feedback_provider or getattr(self._service, "get_user_feedback", None)
+        return provider(raw_user_id) if callable(provider) else {}
 
     def get_benchmark_identities(self):
         return self._benchmark_identity_provider() if self._benchmark_identity_provider else {}

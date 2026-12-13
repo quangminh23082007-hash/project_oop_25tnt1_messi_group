@@ -1,5 +1,6 @@
 import streamlit as st
 
+from src.ui.components.id_selector import select_id
 from src.ui.components.error_handler import handle_ui_error
 from src.ui.components.game_card import render_recommendation_card
 from src.ui.data import genre_options, user_id_options
@@ -16,28 +17,17 @@ def render_recommend_view(service: UIRecommendationService) -> None:
 
     with col_ctrl:
         st.markdown('<div class="section-label">Bộ điều khiển</div>', unsafe_allow_html=True)
-        available_users = user_id_options(service)
-        if available_users:
-            options = [*available_users, "Nhập User ID khác..."]
-            selected_user = st.selectbox("User ID gốc", options=options, key="rec_user_select")
-            if selected_user == "Nhập User ID khác...":
-                raw_user_id = st.text_input("User ID tùy chỉnh", value="", placeholder="Nhập raw_user_id", key="rec_user_custom")
-            else:
-                raw_user_id = selected_user
-        else:
-            raw_user_id = st.text_input("User ID gốc", value="", placeholder="Nhập raw_user_id", key="rec_user_input")
+        raw_user_id = select_id("Người chơi", user_id_options(service), key="rec_user_select")
         top_k = st.slider("Top K", min_value=1, max_value=20, value=5)
         exclude_played = st.checkbox("Loại bỏ game đã chơi", value=True)
 
         catalog_filters = service.supports_catalog_filters
         price_filter = getattr(service, "supports_price_filter", catalog_filters)
         available_genres = genre_options(service) if catalog_filters else []
-        selected_genre = st.selectbox(
-            "Thể loại",
-            options=["Tất cả", *available_genres],
-            disabled=not catalog_filters,
-        )
-        genre_filter = None if selected_genre == "Tất cả" else selected_genre
+        genre_filter = st.multiselect(
+            "Thể loại", available_genres, disabled=not catalog_filters, key="rec_genres",
+            placeholder="Tất cả thể loại", help="Game chỉ cần thuộc một trong các thể loại đã chọn.",
+        ) or None
 
         enable_price_filter = st.checkbox(
             f"Giới hạn giá{currency_suffix}", key="rec_limit_price", disabled=not price_filter,

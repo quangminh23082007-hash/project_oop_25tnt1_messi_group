@@ -2,7 +2,6 @@ import streamlit as st
 
 from src.ui.components.error_handler import handle_ui_error
 from src.ui.components.game_card import render_game_card
-from src.ui.data import game_id_options
 from src.ui.service_protocol import UIRecommendationService
 
 
@@ -10,35 +9,15 @@ from src.ui.service_protocol import UIRecommendationService
 def render_game_catalog_view(service: UIRecommendationService) -> None:
     st.subheader("Tra cứu game")
 
-    col_input, col_btn = st.columns([3, 1])
+    col_input, col_btn = st.columns([3, 1], vertical_alignment="bottom")
     with col_input:
-        available_games = game_id_options(service)
-        if available_games:
-            options = [*available_games, "Nhập mã game khác..."]
-            selected_game = st.selectbox(
-                "Mã game gốc (Steam App ID)",
-                options=options,
-                key="catalog_game_select",
-            )
-            if selected_game == "Nhập mã game khác...":
-                raw_game_id = st.text_input(
-                    "Mã game tùy chỉnh",
-                    value="",
-                    placeholder="Nhập Steam App ID (ví dụ: 570)",
-                    key="catalog_game_custom",
-                )
-            else:
-                raw_game_id = selected_game
-        else:
-            raw_game_id = st.text_input(
-                "Mã game gốc (Steam App ID)",
-                value="",
-                placeholder="Nhập Steam App ID",
-                key="catalog_game_input",
-            )
+        catalog = service.get_catalog_options()
+        raw_game_id = st.selectbox(
+            "Tên game hoặc Steam App ID", list(catalog), key="catalog_game_select",
+            format_func=lambda gid: catalog.get(gid, gid), accept_new_options=True,
+            placeholder="Gõ một phần tên game hoặc App ID",
+        ) or ""
     with col_btn:
-        st.write("")
-        st.write("")
         submit = st.button("Xem chi tiết", use_container_width=True, type="primary")
 
     if submit:

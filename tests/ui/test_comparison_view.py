@@ -156,11 +156,15 @@ def test_comparison_ui_rejects_cold_start_with_one_message():
 
 def test_comparison_ui_shared_invalid_input_and_empty_selection():
     app = AppTest.from_function(comparison_app).run()
-    app.checkbox(key="compare_custom").set_value(True).run()
+    user = app.selectbox(key="compare_user_select")
+    assert user.proto.accept_new_options
+    user.options.append(" ")
+    user.set_value(" ")
     app.button(key="compare_submit").click().run()
     assert not app.exception
     assert len(app.warning) == 1
     assert "raw_user_id" in app.warning[0].value
+    app.selectbox(key="compare_user_select").select_index(0)
     app.multiselect(key="compare_models").set_value([]).run()
     assert app.button(key="compare_submit").disabled
 
@@ -179,7 +183,11 @@ def test_legacy_service_does_not_advertise_unsupported_comparison():
 
 def test_comparison_ui_works_when_selected_primary_bundle_is_unavailable():
     app = AppTest.from_function(unavailable_primary_app).run()
-    app.text_input(key="compare_user_input").set_value("u0")
+    user = app.selectbox(key="compare_user_select")
+    assert user.proto.accept_new_options
+    # AppTest only serializes values listed in its local frontend options.
+    user.options.append("u0")
+    user.set_value("u0")
     app.button(key="compare_submit").click().run()
 
     assert not app.exception

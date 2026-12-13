@@ -1,6 +1,7 @@
 import streamlit as st
 
 from src.contracts.exceptions import ColdStartError, UnknownUserError
+from src.ui.components.id_selector import select_id
 from src.ui.components.error_handler import handle_ui_error
 from src.ui.components.game_card import render_comparison_card
 from src.ui.data import genre_options, user_id_options
@@ -23,12 +24,7 @@ def render_compare_view(service: UIRecommendationService) -> None:
             "Model", names, default=list(names[:3]), key="compare_models"
         )
     with user_col:
-        user_field = st.empty()
-        use_custom_user = st.checkbox("Nhập User ID khác", value=not bool(users), key="compare_custom")
-        if use_custom_user or not users:
-            user_id = user_field.text_input("Người chơi", key="compare_user_input")
-        else:
-            user_id = user_field.selectbox("Người chơi", users, key="compare_user_select")
+        user_id = select_id("Người chơi", users, key="compare_user_select")
     with count_col:
         top_k = st.slider("Số lượng game", min_value=1, max_value=20, value=5, key="compare_top_k")
 
@@ -36,16 +32,18 @@ def render_compare_view(service: UIRecommendationService) -> None:
     max_price = None
     price_currency = getattr(service, "price_currency", "USD")
     supports_price = getattr(service, "supports_price_filter", service.supports_catalog_filters)
-    widths = ([2] if service.supports_catalog_filters else []) + ([2] if supports_price else []) + [2, 1]
+    widths = ([2] if service.supports_catalog_filters else []) + ([1, 1.4] if supports_price else []) + [2, 1]
     filters = iter(st.columns(widths, vertical_alignment="bottom"))
     if service.supports_catalog_filters:
         genre_filter = next(filters).multiselect("Thể loại", genre_options(service), key="compare_genres") or None
     if supports_price:
-        with next(filters):
-            currency_suffix = f" ({price_currency})" if price_currency else ""
-            price_field = st.empty()
-            if st.checkbox(f"Giới hạn giá{currency_suffix}", key="compare_limit_price"):
-                max_price = price_field.number_input("Giá tối đa", min_value=0.0, value=50.0, key="compare_max_price")
+        limit_price = next(filters).checkbox("Giới hạn giá", key="compare_limit_price")
+        currency_suffix = f" ({price_currency})" if price_currency else ""
+        price_value = next(filters).number_input(
+            f"Giá tối đa{currency_suffix}", min_value=0.0, value=50.0,
+            disabled=not limit_price, key="compare_max_price",
+        )
+        max_price = price_value if limit_price else None
     exclude_played = next(filters).checkbox(
         "Loại game đã tương tác", value=True, key="compare_exclude",
         help="Dùng cùng lịch sử train và tương tác mới trong phiên cho mọi model.",
