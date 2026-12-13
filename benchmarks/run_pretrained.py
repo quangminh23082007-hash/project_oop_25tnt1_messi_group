@@ -31,6 +31,9 @@ MODEL_TYPES = {
     "bpr": "BPRMatrixFactorization",
     "text_bpr": "TextBPRMatrixFactorization",
 }
+# Historical reference reports remain BPR/TextBPR only. Fresh benchmarks can
+# evaluate newly trained LightGCN against the same prepared cohort.
+BENCHMARK_MODEL_TYPES = {**MODEL_TYPES, "lightgcn": "LightGCNRecommender"}
 
 
 def _path(value):
@@ -339,8 +342,8 @@ def _benchmark_config(config_path, split, max_users, output_dir):
         if not isinstance(spec, dict):
             raise PretrainedReportError("Each model specification must be an object.")
         kind = spec.get("kind")
-        if kind not in ("bpr", "text_bpr", "cornac_most_pop"):
-            raise PretrainedReportError("Supported benchmark kinds: bpr, text_bpr, cornac_most_pop.")
+        if kind not in (*BENCHMARK_MODEL_TYPES, "cornac_most_pop"):
+            raise PretrainedReportError("Supported benchmark kinds: bpr, text_bpr, lightgcn, cornac_most_pop.")
         fields = {"kind", "name"} if kind == "cornac_most_pop" else {"kind", "name", "model_dir"}
         if set(spec) != fields:
             raise PretrainedReportError(f"{kind} model fields must be {sorted(fields)}.")
@@ -353,7 +356,7 @@ def _benchmark_config(config_path, split, max_users, output_dir):
             spec["model_dir"] = str(_path(spec["model_dir"]))
     if "cornac_most_pop" not in kinds:
         raise PretrainedReportError("The benchmark requires an actual Cornac MostPop model.")
-    if not any(kind in ("bpr", "text_bpr") for kind in kinds):
+    if not any(kind in BENCHMARK_MODEL_TYPES for kind in kinds):
         raise PretrainedReportError("The benchmark requires a saved model from the project.")
     config["prepared_dir"] = str(_path(config["prepared_dir"]))
     config["output_dir"] = str(_path(config["output_dir"] if output_dir is None else output_dir))
@@ -438,7 +441,7 @@ def run_benchmark(config_path, *, split=None, max_users=None, output_dir=None):
                 spec["model_dir"], prepared, name=spec["name"]
             )
             load_seconds = perf_counter() - started
-            if provider.model_type != MODEL_TYPES[spec["kind"]]:
+            if provider.model_type != BENCHMARK_MODEL_TYPES[spec["kind"]]:
                 raise PretrainedReportError(
                     f"{spec['name']} bundle type does not match {spec['kind']}."
                 )

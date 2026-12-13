@@ -134,10 +134,16 @@ class BPRMatrixFactorization(BaseRecommender):
 
     def score_all(self, user_idx):
         self._check_user(user_idx)
+        mask = getattr(self, "personalized_users", None)
+        if mask is not None and not mask[user_idx]:
+            return self.cold_start_counts.copy()
         return self.Q @ self.P[user_idx]
 
     def score(self, user_idx, item_idx):
         self._check_pair(user_idx, item_idx)
+        mask = getattr(self, "personalized_users", None)
+        if mask is not None and not mask[user_idx]:
+            return float(self.cold_start_counts[item_idx])
         return float(self.P[user_idx] @ self.Q[item_idx])
 
 

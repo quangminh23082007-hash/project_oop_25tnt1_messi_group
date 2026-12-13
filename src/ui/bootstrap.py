@@ -139,7 +139,7 @@ def create_demo_service() -> RecommendationService:
     return svc
 
 
-SERVICE_MODES = ("demo", "bpr", "text-bpr")
+SERVICE_MODES = ("demo", "bpr", "text-bpr", "hybrid", "lightgcn", "best")
 
 
 def default_service_mode() -> str:
@@ -157,7 +157,7 @@ def get_service(mode: str = "demo") -> UIRecommendationService:
             mode="demo",
             supports_catalog_filters=True,
         )
-    if normalized in ("bpr", "text-bpr"):
+    if normalized in ("bpr", "text-bpr", "hybrid", "lightgcn", "best"):
         from src.integration import create_real_service
 
         return create_real_service(normalized)

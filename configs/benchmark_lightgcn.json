@@ -1,0 +1,32 @@
+{
+  "run_name": "lightgcn_vs_bpr",
+  "prepared_dir": "PREPARED",
+  "models": [
+    {
+      "kind": "bpr",
+      "name": "BPR",
+      "model_dir": "artifacts/models/bpr/cpu"
+    },
+    {
+      "kind": "lightgcn",
+      "name": "LightGCN",
+      "model_dir": "artifacts/models/lightgcn/cpu"
+    },
+    {
+      "kind": "cornac_most_pop",
+      "name": "CornacMostPop"
+    }
+  ],
+  "protocol": {
+    "ks": [
+      5,
+      10
+    ]
+  },
+  "benchmark": {
+    "split": "validation",
+    "max_users": 2000,
+    "seed": 42
+  },
+  "output_dir": "results/benchmark"
+}

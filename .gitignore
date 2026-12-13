@@ -28,3 +28,6 @@ env/
 .idea/
 .DS_Store
 results/
+
+# Local copy of the original prepared input.
+/PREPARED/

@@ -51,15 +51,13 @@ class NegativeSampler:
         if self.n_users * self.n_items > np.iinfo(np.int64).max:
             raise ValueError("User/item index product exceeds int64")
         pairs = validate_pairs(observed, self.n_users, self.n_items)
-        self.blocked = pair_sets(pairs)
-        self.keys = np.sort(pairs[:, 0] * self.n_items + pairs[:, 1])
-        self.full_users = {u for u, seen in self.blocked.items()
-                           if len(seen) == self.n_items}
-        self.dense = {
-            u: np.asarray([i for i in range(self.n_items) if i not in seen], dtype=np.int64)
-            for u, seen in self.blocked.items()
-            if self.n_items / 2 < len(seen) < self.n_items
-        }
+        self.keys = pairs[:, 0] * self.n_items + pairs[:, 1]
+        users, starts, counts = np.unique(pairs[:, 0], return_index=True, return_counts=True)
+        self.full_users = set(map(int, users[counts == self.n_items]))
+        self.dense = {}
+        for u, start, count in zip(users, starts, counts):
+            if self.n_items / 2 < count < self.n_items:
+                self.dense[int(u)] = np.setdiff1d(np.arange(self.n_items), pairs[start:start+count, 1], assume_unique=True)
 
     def contains(self, users, items):
         keys = np.asarray(users, dtype=np.int64) * self.n_items + items
@@ -146,7 +144,14 @@ def fit_torch(model, interactions, n_users, n_items, *, observed=None,
     torch.manual_seed(model.seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(model.seed)
-    model._initialize_parameters(rng)
+    for name, rows in (("P", model.n_users), ("Q", model.n_items)):
+        values = np.empty((rows, model.factors), dtype=np.float32)
+        for start in range(0, rows, 65536):
+            end = min(rows, start+65536)
+            values[start:end] = rng.normal(0, 0.1, (end-start, model.factors))
+        setattr(model, name, values)
+    if is_text:
+        model.W = np.zeros((model.factors, model.X.shape[1]), dtype=np.float32)
     parameters = {
         name: torch.nn.Parameter(torch.as_tensor(getattr(model, name), dtype=torch.float32,
                                                 device=device).clone())

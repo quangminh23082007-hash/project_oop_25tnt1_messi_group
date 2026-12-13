@@ -2,6 +2,12 @@
 
 Đồ án xây dựng hệ thống đề xuất game với các tầng Data, Model, Service và Evaluation. Mọi tầng dùng chung DTO, giao diện và ngoại lệ trong `src/contracts/`.
 
+Fresh full retraining: [processed-gamedata, minimum three positive TRAIN interactions, all models and two-GPU workflow](docs/MODEL_HANDOFF_FULL_RETRAIN.md). This creates new preparation files and CPU exports without requiring old model bundles.
+
+Local model extension: [review improvements and BPR/content hybrid](docs/REVIEW_HYBRID.md). The existing dataset and BPR weights are reused; new quality metrics require running the supplied Kaggle notebook on the original prepared artifacts.
+
+Local model extension: [LightGCN training and CPU serving](docs/LIGHTGCN.md) reuses the saved dataset split and trains a separate graph model without Qwen or review-text recovery.
+
 ## Mã nguồn và tài liệu
 
 | Phần | Vị trí |
@@ -104,3 +110,9 @@ Chạy thử 100 người dùng của tập test.
 ```
 
 Kết quả benchmark đầy đủ được lưu riêng cùng cấu hình lần chạy để dùng cho báo cáo. Mã nguồn trên GitHub tham chiếu tới dữ liệu gốc và release model khi tái lập thực nghiệm.
+
+## Filtered retraining and BPR/TextBPR handoff
+
+The current full retrain recipe imports `synnix/processed-gamedata` with its supplied split labels, uses `min_user=3`, `min_item=2` and `coverage_policy=positive_core`, preserves the relative order of retained IDs in a new mapping, and exports separate verified CPU bundles and matching evaluation data. See [the current upload and handoff instructions](docs/MODEL_HANDOFF_FULL_RETRAIN.md). Old weights remain a separate experiment.
+
+The threshold counts positive TRAIN interactions and reduces memory demand; it is not a guarantee against GPU out-of-memory errors or exact reproduction of legacy metrics. Check full-data capacity with one epoch per model before a long run. Existing legacy release weights and their matching prepared dataset remain unchanged.

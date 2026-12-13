@@ -24,6 +24,9 @@ def main() -> None:
         "demo": "Demo",
         "bpr": "Dataset thật - BPR",
         "text-bpr": "Dataset thật - TextBPR",
+        "hybrid": "Dataset thật - BPR + Nội dung",
+        "lightgcn": "Dataset thật - LightGCN",
+        "best": "Dataset thật - Model tốt nhất theo validation",
     }
     default_mode = default_service_mode()
     with st.sidebar:
@@ -37,6 +40,10 @@ def main() -> None:
         )
         if service_mode == "demo":
             st.info("Đang dùng dữ liệu minh họa tích hợp sẵn.")
+        elif service_mode == "best":
+            st.success("Đang dùng model được chọn theo validation của lần retrain đầy đủ.")
+        elif service_mode == "hybrid":
+            st.success("Đang dùng BPR kết hợp nội dung, với trọng số chọn trên validation.")
         else:
             st.success(f"Đang dùng model {service_mode.upper()} đã train trên dữ liệu thật.")
 
