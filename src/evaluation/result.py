@@ -221,6 +221,8 @@ def save_results(
     results: Iterable[EvaluationResult],
     output_dir: str | Path,
     run_config: Mapping[str, object],
+    *,
+    bind_summary: bool = False,
 ) -> dict[str, Path]:
     if isinstance(results, (str, bytes, bytearray, Mapping, Set)):
         raise InvalidParameterError("results must be an ordered iterable.")
@@ -261,6 +263,14 @@ def save_results(
         skipped_rows.extend(skipped)
 
     metric_names = metric_names or ()
+    summary_csv = _csv_text(_SUMMARY_COLUMNS + metric_names, summary_rows)
+    if bind_summary:
+        # Explicit opt-in for the legacy benchmark runner. Phase 2 uses a manifest.
+        artifacts = run_config.get("artifacts", {})
+        if not isinstance(artifacts, Mapping):
+            raise DataValidationError("run_config.artifacts must be an object.")
+        digest = hashlib.sha256(summary_csv.encode("utf-8")).hexdigest()
+        run_config = {**run_config, "artifacts": {**artifacts, "summary_sha256": digest}}
 
     try:
         config_text = json.dumps(
@@ -276,18 +286,11 @@ def save_results(
         ) from error
 
     contents = {
-        "summary": _csv_text(_SUMMARY_COLUMNS + metric_names, summary_rows),
+        "summary": summary_csv,
         "per_user": _csv_text(_USER_COLUMNS + metric_names, user_rows),
         "skipped_users": _csv_text(_SKIPPED_COLUMNS, skipped_rows),
         "run_config": config_text,
     }
-
-    # Bind the metadata to the exact summary bytes written alongside it.
-    metadata = json.loads(config_text)
-    if not isinstance(metadata.get("artifacts", {}), dict):
-        raise DataValidationError("run_config.artifacts must be an object.")
-    metadata["artifacts"] = {**metadata.get("artifacts", {}), "summary_sha256": hashlib.sha256(contents["summary"].encode("utf-8")).hexdigest()}
-    contents["run_config"] = json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
 
     if isinstance(output_dir, str) and not output_dir.strip():
         raise InvalidParameterError("output_dir must not be empty.")

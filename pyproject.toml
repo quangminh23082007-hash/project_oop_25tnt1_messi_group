@@ -27,4 +27,6 @@ include = ["src", "src.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Older Evaluation tests import the local conftest by its unqualified name.
+pythonpath = ["tests/evaluation"]
 addopts = "--import-mode=importlib"

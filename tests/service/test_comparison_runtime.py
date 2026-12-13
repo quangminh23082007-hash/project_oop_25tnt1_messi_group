@@ -41,12 +41,16 @@ def test_ui_adapter_uses_one_snapshot_for_both_models_and_refills_top_k():
     assert included.results["BPR"].recommendations[0].game_id == "g2"
 
 
-def test_unknown_model_preserves_success_and_requested_order():
-    service = PretrainedComparisonService({"BPR": StubPretrained("bpr")})
-    result = service.compare_recommendations("u0", ["Missing", "BPR"])
-    assert tuple(result.results) == ("Missing", "BPR")
-    assert result.results["Missing"].error_code == "ConfigurationError"
-    assert result.results["BPR"].status == "success"
+def test_unknown_key_rejects_request_before_dispatch():
+    from src.contracts.exceptions import InvalidParameterError
+    from unittest.mock import patch
+
+    provider = StubPretrained("bpr")
+    service = PretrainedComparisonService({"BPR": provider})
+    with patch.object(provider, "recommend_games") as recommend:
+        with pytest.raises(InvalidParameterError):
+            service.recommend_models("u0", model_keys=["BPR", "Missing"])
+        recommend.assert_not_called()
 
 
 def test_standard_comparison_refills_and_shares_history():

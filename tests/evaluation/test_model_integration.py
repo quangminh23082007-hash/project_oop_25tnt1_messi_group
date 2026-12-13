@@ -190,11 +190,14 @@ class ModelIntegrationTests(unittest.TestCase):
                         expected_rows,
                     )
 
-            exported = json.loads(paths["run_config"].read_text(encoding="utf-8"))
-            import hashlib
-            self.assertEqual(exported.pop("artifacts")["summary_sha256"], hashlib.sha256(paths["summary"].read_bytes()).hexdigest())
-            self.assertEqual(exported, metadata)
-            self.assertNotIn("artifacts", metadata)
+            self.assertEqual(
+                json.loads(
+                    paths["run_config"].read_text(
+                        encoding="utf-8"
+                    )
+                ),
+                metadata,
+            )
 
     def test_bpr_callback_receives_current_public_candidate(self):
         model = BPRMatrixFactorization(

@@ -15,6 +15,9 @@ class CompactInteractions:
 
 
 def compact_interactions(dataset):
+    # Foreign providers and demo fixtures do not require optional parquet dependencies.
+    if type(dataset).__module__ != "src.data.dataset":
+        return None
     from src.data.dataset import InteractionDataset
     if type(dataset) is not InteractionDataset:
         return None

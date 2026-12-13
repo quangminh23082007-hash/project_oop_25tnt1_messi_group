@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional, Sequence
 
-from src.contracts.dto import ComparisonResult
+from src.contracts.extensions import RecommendationComparison, ServingModelInfo
+from src.service.model_comparison import LegacyComparisonMixin
 from src.contracts.exceptions import ConfigurationError
 from src.service.validators import normalize_extra_seen
 
 
-class UIServiceAdapter:
+class UIServiceAdapter(LegacyComparisonMixin):
     """Normalize demo and pretrained services for the Streamlit UI."""
 
     def __init__(
@@ -76,23 +77,35 @@ class UIServiceAdapter:
 
     @property
     def supports_model_comparison(self) -> bool:
-        models = getattr(self._service, "available_models", None)
-        return (
-            callable(getattr(self._service, "compare_recommendations", None))
-            and isinstance(models, Sequence)
-            and not isinstance(models, (str, bytes))
-        ) or (
-            callable(self._comparison_service_factory)
-            and len(self._comparison_model_names) >= 2
-        )
+        if self._comparison_service_factory is not None:
+            return True
+        return all(callable(getattr(self._service, method, None))
+                   for method in ("list_models", "recommend_models"))
+
+    def _comparison_backend(self):
+        if not self.supports_model_comparison:
+            raise ConfigurationError("This service does not support model comparison.")
+        if self._comparison_service_factory is None:
+            return self._service
+        if self._comparison_service is None:
+            self._comparison_service = self._comparison_service_factory()
+        return self._comparison_service
+
+    def list_models(self) -> tuple[ServingModelInfo, ...]:
+        return tuple(self._comparison_backend().list_models())
+
+    @property
+    def comparison_preview(self) -> tuple[str, ...]:
+        """Known installed slot labels for the initial render, without loading any weights."""
+        if self._comparison_service_factory is not None and self._comparison_service is None:
+            return self._comparison_model_names
+        return ()
 
     @property
     def available_models(self) -> tuple[str, ...]:
         if not self.supports_model_comparison:
             return ()
-        if self._comparison_service_factory is not None:
-            return self._comparison_model_names
-        return tuple(self._service.available_models)
+        return self._comparison_model_names or tuple(m.key for m in self.list_models())
 
     def get_catalog_options(self) -> dict[str, str]:
         service = self._require_service()
@@ -114,43 +127,27 @@ class UIServiceAdapter:
         provider = getattr(self._service, "get_interaction_snapshot", None)
         return provider(raw_user_id) if callable(provider) else ()
 
-    def compare_recommendations(
-        self,
-        raw_user_id: str,
-        model_names: Sequence[str],
-        top_k: int = 10,
-        exclude_played: bool = True,
-        genre_filter: Any = None,
-        max_price: Optional[float] = None,
-        *, extra_seen=None,
-    ) -> ComparisonResult:
-        if not self.supports_model_comparison:
-            raise ConfigurationError("This service does not support model comparison.")
-        backend = self._service
-        if self._comparison_service_factory is not None:
-            if self._comparison_service is None:
-                self._comparison_service = self._comparison_service_factory()
-            backend = self._comparison_service
-        snapshot = normalize_extra_seen(self.get_interaction_snapshot(raw_user_id) if extra_seen is None else extra_seen)
-        history_arguments = {"extra_seen": snapshot} if snapshot else {}
-        return backend.compare_recommendations(
-            raw_user_id=raw_user_id,
-            model_names=model_names,
-            top_k=top_k,
-            exclude_played=exclude_played,
-            genre_filter=genre_filter,
-            max_price=max_price,
-            **history_arguments,
+    def recommend_models(self, raw_user_id: str, *, model_keys=None, top_k=10,
+                         exclude_played=True, genre_filter=None, max_price=None,
+                         extra_seen=None) -> RecommendationComparison:
+        backend = self._comparison_backend()
+        snapshot = self.get_interaction_snapshot(raw_user_id) if extra_seen is None else extra_seen
+        return backend.recommend_models(
+            raw_user_id, model_keys=model_keys, top_k=top_k, exclude_played=exclude_played,
+            genre_filter=genre_filter, max_price=max_price, extra_seen=normalize_extra_seen(snapshot),
         )
 
+    def compare_recommendations(self, raw_user_id, model_names, *args, extra_seen=None, **kwargs):
+        if not self.supports_model_comparison:
+            raise ConfigurationError("This service does not support model comparison.")
+        snapshot = self.get_interaction_snapshot(raw_user_id) if extra_seen is None else extra_seen
+        return super().compare_recommendations(raw_user_id, model_names, *args, extra_seen=snapshot, **kwargs)
+
     def __getattr__(self, name: str) -> Any:
-        if self._service is None:
-            # Let list controls render empty and allow the comparison tab to
-            # accept a manually entered user ID when the primary bundle failed.
-            if name in {"get_available_user_ids", "get_available_game_ids", "get_available_genres"}:
-                return lambda *args, **kwargs: []
-            self._require_service()
-        return getattr(self._service, name)
+        # Comparison-only backends need no single-model catalog or user selector.
+        if name in {"get_available_user_ids", "get_available_game_ids", "get_available_genres"}:
+            return getattr(self._service, name, lambda *args, **kwargs: [])
+        return getattr(self._require_service(), name)
 
 
 __all__ = ["UIServiceAdapter"]

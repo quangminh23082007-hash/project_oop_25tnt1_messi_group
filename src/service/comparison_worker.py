@@ -9,8 +9,9 @@ from src.contracts.dto import RecommendationResult
 from src.contracts.exceptions import ConfigurationError
 
 
-def run_isolated(folder, raw_user_id, *, timeout, game_prices=None, **kwargs):
-    request = dict(folder=str(Path(folder).resolve()), raw_user_id=raw_user_id, kwargs=kwargs)
+def run_isolated(folder, raw_user_id, *, timeout, game_prices=None, allow_cold_start_fallback=False, **kwargs):
+    request = dict(folder=str(Path(folder).resolve()), raw_user_id=raw_user_id, kwargs=kwargs,
+                   allow_cold_start_fallback=allow_cold_start_fallback)
     if game_prices:
         request["game_prices"] = dict(game_prices)
     try:
@@ -34,7 +35,8 @@ def main():
 
     request = json.load(sys.stdin)
     model = PretrainedRecommender.load(
-        request["folder"], allow_cold_start_fallback=False, game_prices=request.get("game_prices"),
+        request["folder"], allow_cold_start_fallback=request["allow_cold_start_fallback"],
+        game_prices=request.get("game_prices"),
     )
     rows = model.recommend_games(request["raw_user_id"], **request["kwargs"])
     json.dump([asdict(row) for row in rows], sys.stdout, ensure_ascii=True)

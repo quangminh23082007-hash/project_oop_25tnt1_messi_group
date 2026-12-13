@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import os
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from copy import copy
 from pathlib import Path
 from functools import lru_cache
@@ -16,12 +16,15 @@ from typing import Mapping, Optional
 import numpy as np
 
 from src.contracts.exceptions import ConfigurationError
+from src.contracts.extensions import ComparisonServiceConfig, ModelSpec, ServingModelSpec
+from src.contracts.interfaces import ServingRecommendationProvider
+from src.service.model_comparison import ComparisonService, load_comparison_service
 from src.pretrained_catalog import PRETRAINED_MODELS, PretrainedModelSpec
 from src.service.backend_access import legacy_serving_fields
 from src.service.prepared_feedback import prepared_feedback
 from src.service.pretrained import PretrainedServiceFacade
 from src.service.pretrained_comparison import (
-    PretrainedComparisonMetadata, PretrainedComparisonService, _OwnedBundleMetadata,
+    PretrainedComparisonMetadata, VerifiedBundle, _OwnedBundleMetadata,
 )
 from src.ui.service_adapter import UIServiceAdapter
 
@@ -36,6 +39,7 @@ class LegacyPretrainedComparisonAdapter:
 
     def __init__(
         self, model: object, bundle_path=None, *, default_timeout_seconds=None, bundle_signature=None,
+        allow_cold_start_fallback=False,
     ) -> None:
         from src.models.pretrained import PretrainedRecommender
 
@@ -47,11 +51,12 @@ class LegacyPretrainedComparisonAdapter:
             and isinstance(seen, np.ndarray)
             and not seen.flags.writeable
         )
-        self._model = copy(model) if owned_bundle else model
-        self._game_prices = getattr(model, "game_prices", {})
+        self._model = copy(model)
+        self._allow_fallback = allow_cold_start_fallback
+        self.game_prices = getattr(model, "game_prices", {})
         self.game_genres = getattr(model, "game_genres", {})
-        if owned_bundle:
-            self._model.allow_cold_start_fallback = False
+        if hasattr(self._model, "allow_cold_start_fallback"):
+            self._model.allow_cold_start_fallback = allow_cold_start_fallback
         self._default_timeout_seconds = default_timeout_seconds if owned_bundle and bundle_path else None
         self._inference_slot = Lock()
         self._bundle_path = Path(bundle_path).resolve() if bundle_path is not None else None
@@ -114,7 +119,7 @@ class LegacyPretrainedComparisonAdapter:
             raise
         try:
             return outcome.result(timeout=max(0.0, deadline - monotonic()))
-        except TimeoutError as exc:
+        except FutureTimeoutError as exc:
             raise TimeoutError(f"Model did not respond within {timeout:g} seconds.") from exc
 
     def _recommend_checked(self, raw_user_id, **kwargs):
@@ -134,7 +139,7 @@ class LegacyPretrainedComparisonAdapter:
         self._check_bundle_signature()
         rows = run_isolated(
             self._bundle_path, raw_user_id, timeout=timeout,
-            game_prices=self._game_prices, **kwargs,
+            game_prices=self.game_prices, allow_cold_start_fallback=self._allow_fallback, **kwargs,
         )
         self._check_bundle_signature()
         return rows
@@ -281,9 +286,7 @@ def create_real_service(model_kind: str = "bpr") -> UIServiceAdapter:
         supports_catalog_filters=bool(getattr(getattr(facade, "model", None), "game_genres", {})),
         supports_price_filter=bool(_game_prices_for(model_dir)),
         price_currency="USD",
-        comparison_service_factory=lambda: _shared_pretrained_comparison_service(
-            tuple(model_dir_for(kind).resolve() for kind in PRETRAINED_MODELS)
-        ),
+        comparison_service_factory=_shared_pretrained_comparison_service,
         comparison_model_names=tuple(spec.display_name for spec in PRETRAINED_MODELS.values()),
         unavailable_reason=unavailable_reason,
         benchmark_identity_provider=installed_benchmark_identities,
@@ -303,6 +306,7 @@ def installed_benchmark_identities():
             identities[spec.display_name] = bundle_identity(model_dir_for(kind))
         except (OSError, ValueError, KeyError):
             identities[spec.display_name] = {}
+        identities[spec.folder] = identities[spec.display_name]
     return identities
 
 
@@ -317,51 +321,77 @@ def _load_pretrained_recommender(model_kind: str):
     return _load_shared_facade(model_dir).model
 
 
-def _load_pretrained_comparison_service(
-    *,
-    preloaded_models: Optional[Mapping[str, object]] = None,
-    model_errors: Optional[Mapping[str, tuple[str, str]]] = None,
-) -> PretrainedComparisonService:
-    configured_timeout = os.getenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", "").strip()
-    default_timeout = DEFAULT_COMPARISON_TIMEOUT_SECONDS if not configured_timeout else None
+def _timeouts():
+    configured = os.getenv("RECSYS_COMPARISON_TIMEOUT_SECONDS", "").strip()
+    if not configured:
+        return DEFAULT_COMPARISON_TIMEOUT_SECONDS, None
+    if configured.lower() == "off":
+        return None, None
     try:
-        timeout = float(configured_timeout) if configured_timeout.lower() not in ("", "off") else None
-    except ValueError as exc:
-        raise ConfigurationError("RECSYS_COMPARISON_TIMEOUT_SECONDS must be a positive number or 'off'.") from exc
+        seconds = float(configured)
+        if math.isfinite(seconds) and seconds > 0:
+            return None, seconds
+    except ValueError:
+        pass
+    raise ConfigurationError("RECSYS_COMPARISON_TIMEOUT_SECONDS must be a positive number or 'off'.")
 
-    models = {}
-    errors = dict(model_errors or {})
-    for name, model in (preloaded_models or {}).items():
-        if name in errors:
-            raise ConfigurationError(f"Model '{name}' is both preloaded and marked as failed.")
-        try:
-            models[name] = (model if isinstance(getattr(model, "comparison_metadata", None), PretrainedComparisonMetadata)
-                            else LegacyPretrainedComparisonAdapter(model))
-        except Exception as exc:
-            errors[name] = (type(exc).__name__, str(exc) or type(exc).__name__)
-    for model_kind, spec in PRETRAINED_MODELS.items():
-        display_name = spec.display_name
-        if display_name in models or display_name in errors:
-            continue
-        try:
-            model = _load_pretrained_recommender(model_kind)
-            folder = model_dir_for(model_kind).resolve()
-            models[display_name] = LegacyPretrainedComparisonAdapter(
-                model, folder, default_timeout_seconds=default_timeout,
-                bundle_signature=_loaded_signatures.get(folder),
-            )
-        except Exception as exc:
-            errors[display_name] = (type(exc).__name__, str(exc) or type(exc).__name__)
-    return PretrainedComparisonService(
-        models, model_errors=errors, model_timeout_seconds=timeout,
-        expected_data_fingerprint=os.getenv("RECSYS_COMPARISON_DATA_FINGERPRINT", "").strip() or None,
-        game_prices=_game_prices_for(model_dir_for(next(iter(PRETRAINED_MODELS)))),
+
+def load_serving_model(spec: ModelSpec, *, allow_cold_start_fallback: bool) -> ServingRecommendationProvider:
+    """Dispatch a registered CPU bundle to an independent raw-ID serving adapter."""
+    if not isinstance(spec, ModelSpec) or spec.mode != "pretrained" or type(allow_cold_start_fallback) is not bool:
+        raise ConfigurationError("Expected a pretrained model and an explicit fallback policy.")
+    kind = spec.model_id.replace("_", "-")
+    if kind not in PRETRAINED_MODELS or spec.parameters or spec.config_version != "1":
+        raise ConfigurationError("Unknown serving model, config version or parameters.")
+    default_timeout, hard_timeout = _timeouts()
+    folder = Path(spec.artifact_path).expanduser().resolve()
+    if folder == model_dir_for(kind).resolve():
+        model = _load_pretrained_recommender(kind)
+    else:
+        model = _load_shared_facade(folder).model
+    if model.model_name != PRETRAINED_MODELS[kind].folder:
+        raise ConfigurationError("Bundle identity differs from the requested model.")
+    adapter = LegacyPretrainedComparisonAdapter(
+        model, folder, default_timeout_seconds=default_timeout, bundle_signature=_loaded_signatures.get(folder),
+        allow_cold_start_fallback=allow_cold_start_fallback,
+    )
+    return VerifiedBundle(
+        adapter, allow_fallback=allow_cold_start_fallback, timeout=hard_timeout,
+        expected_fingerprint=os.getenv("RECSYS_COMPARISON_DATA_FINGERPRINT", "").strip() or None,
     )
 
+
+def _installed_slots():
+    enabled = {key.strip() for key in os.getenv("RECSYS_COMPARISON_FALLBACK_MODELS", "").split(",")
+               if key.strip()}
+    if enabled.difference(spec.display_name for spec in PRETRAINED_MODELS.values()):
+        raise ConfigurationError("Unknown slot in RECSYS_COMPARISON_FALLBACK_MODELS.")
+    return tuple((entry.display_name, entry.folder, str(model_dir_for(kind).resolve()),
+                  entry.display_name in enabled) for kind, entry in PRETRAINED_MODELS.items())
+
+
+def _installed_config(slots) -> ComparisonServiceConfig:
+    return ComparisonServiceConfig(tuple(
+        ServingModelSpec(key, ModelSpec(model_id, key, "1", {}, "pretrained", path), allow_fallback)
+        for key, model_id, path, allow_fallback in slots
+    ))
+
+
+def _load_pretrained_comparison_service() -> ComparisonService:
+    _timeouts()
+    return load_comparison_service(_installed_config(_installed_slots()))
+
+
+def _shared_pretrained_comparison_service() -> ComparisonService:
+    return _cached_comparison(_installed_slots(), _timeouts(),
+                              os.getenv("RECSYS_COMPARISON_DATA_FINGERPRINT", ""))
+
+
 @lru_cache(maxsize=1)
-def _shared_pretrained_comparison_service(bundle_paths: tuple[Path, ...]) -> PretrainedComparisonService:
-    """Validate the same immutable installed bundles once across UI modes."""
-    return _load_pretrained_comparison_service()
+def _cached_comparison(slots, timeouts, expected_fingerprint) -> ComparisonService:
+    # Settings affecting the loader are part of the cache key, across all Streamlit sessions.
+    return load_comparison_service(_installed_config(slots))
 
 
-__all__ = ["PRETRAINED_MODELS", "PretrainedModelSpec", "assert_bundle_inventory_unchanged", "create_real_service", "model_dir_for"]
+__all__ = ["PRETRAINED_MODELS", "PretrainedModelSpec", "assert_bundle_inventory_unchanged",
+           "create_real_service", "model_dir_for", "load_serving_model", "load_comparison_service"]

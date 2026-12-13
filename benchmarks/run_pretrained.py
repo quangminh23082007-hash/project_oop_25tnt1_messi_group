@@ -508,7 +508,7 @@ def run_benchmark(config_path, *, split=None, max_users=None, output_dir=None):
         "models": model_reports,
         "output_directory": str(destination),
     }
-    return save_results(results, destination, run_metadata)
+    return save_results(results, destination, run_metadata, bind_summary=True)
 
 
 def main(argv=None):

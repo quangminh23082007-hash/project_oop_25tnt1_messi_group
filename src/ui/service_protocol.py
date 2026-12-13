@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Optional, Protocol, Sequence, runtime_checkable
 
-from src.contracts.dto import ComparisonResult, GameItem, RecommendationResult
+from src.contracts.dto import GameItem, RecommendationResult
+from src.contracts.interfaces import MultiModelRecommendationService
 
 
 class UIRecommendationService(Protocol):
@@ -59,25 +60,11 @@ class UIRecommendationService(Protocol):
 
 
 @runtime_checkable
-class UIComparisonService(Protocol):
-    """Optional comparison capability; legacy single-model services need not implement it."""
+class UIComparisonService(MultiModelRecommendationService, Protocol):
+    """Optional comparison capability for the UI adapter."""
 
     @property
     def supports_model_comparison(self) -> bool: ...
-
-    @property
-    def available_models(self) -> tuple[str, ...]: ...
-
-    def compare_recommendations(
-        self,
-        raw_user_id: str,
-        model_names: Sequence[str],
-        top_k: int = 10,
-        exclude_played: bool = True,
-        genre_filter: Any = None,
-        max_price: Optional[float] = None,
-        *, extra_seen: Optional[Sequence[str]] = None,
-    ) -> ComparisonResult: ...
 
 
 __all__ = ["UIRecommendationService", "UIComparisonService"]

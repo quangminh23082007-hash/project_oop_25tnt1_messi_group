@@ -76,14 +76,10 @@ def main() -> int:
 
     current_rss = _rss_bytes()
     peak_rss = max(peak_rss, current_rss)
-    errors = comparison.configuration_errors
+    errors = {m.key: (m.error.code, m.error.message) for m in comparison.list_models() if m.error}
     print(json.dumps({
         "elapsed_seconds": round(time.perf_counter() - started, 3),
-        "comparison_startup_seconds": round(comparison.startup_seconds, 3),
-        "validation_seconds_by_model": {
-            name: round(seconds, 3)
-            for name, seconds in comparison.validation_seconds.items()
-        },
+        "load_seconds_by_model": {m.key: m.load_seconds for m in comparison.list_models()},
         "rss_before_mib": round(initial_rss / 1024**2, 2),
         "rss_after_mib": round(current_rss / 1024**2, 2),
         "sampled_peak_rss_mib": round(peak_rss / 1024**2, 2),

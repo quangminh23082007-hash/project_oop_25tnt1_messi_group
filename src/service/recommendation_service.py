@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import logging
 from importlib import import_module
 from typing import Any, List, Mapping, Optional, Sequence
 
 import numpy as np
 
 from src.contracts.dto import (
-    ComparisonResult,
     EvaluationResult,
     GameItem,
-    ModelComparisonResult,
     RecommendationResult,
     ScoredItem,
 )
@@ -34,6 +31,7 @@ from src.contracts.interfaces import (
 )
 from src.service.filters import FilterCriteria, game_passes_filters, parse_filter_criteria
 from src.service.formatters import format_recommendations_table
+from src.service.model_comparison import ComparisonService, LegacyComparisonMixin, load_slot
 from src.service.mappers import to_recommendation_result
 from src.service.validators import (
     model_matches_dataset,
@@ -41,15 +39,44 @@ from src.service.validators import (
     validate_evaluation_dataset,
     validate_fallback_model,
     validate_id,
-    normalize_extra_seen,
     validate_top_k,
 )
 
 
-logger = logging.getLogger(__name__)
+class _RegisteredProvider:
+    """Adapt an already fitted registry model using the owning service's train snapshot."""
+    supports_catalog_filters = True
+    is_ready = True
+
+    def __init__(self, service, dataset, model):
+        if dataset is None or not model.is_fitted:
+            raise ModelNotFittedError("Registered model is not fitted.")
+        if not model_matches_dataset(model, dataset):
+            raise DataValidationError("Registered model does not match the service train dataset.")
+        self.service = service
+        self.model = model
+        self.model_name = model.name
+        # Within this registry all slots use exactly the same dataset and catalog object.
+        self.provenance = {
+            "source_namespace": "service_registry",
+            "mapping_fingerprint": dataset.mapping_fingerprint,
+            "train_fingerprint": dataset.fingerprint,
+            "history_fingerprint": dataset.fingerprint,
+            "candidate_policy": "mapped_catalog_minus_requested_history",
+            "catalog_fingerprint": "shared_registry_catalog",
+            "execution_revision": service._comparison_revision,
+        }
+
+    def recommend_games(self, raw_user_id, top_k=10, exclude_played=True, genre_filter=None,
+                        max_price=None, *, extra_seen=()):
+        return self.service._recommend_games_for_model(
+            self.model, self.model_name, raw_user_id, top_k, exclude_played,
+            parse_filter_criteria(genre_filter, max_price), shared_candidate_policy=True,
+            extra_seen=frozenset(extra_seen) if exclude_played else frozenset(),
+        )
 
 
-class RecommendationService:
+class RecommendationService(LegacyComparisonMixin):
     """Facade coordinating model inference, data access, filtering, and evaluation."""
 
     def __init__(
@@ -72,6 +99,7 @@ class RecommendationService:
             validate_fallback_model(fallback_model)
 
         self._model = model
+        self._comparison_revision = 0
         self._model_registry: dict[str, BaseRecommender] = {}
         if model_registry is not None:
             if not isinstance(model_registry, Mapping):
@@ -131,6 +159,7 @@ class RecommendationService:
         if not replace and name in self._model_registry and self._model_registry[name] is not model:
             raise InvalidParameterError(f"Model name '{name}' is already registered.")
         self._model_registry[name] = model
+        self._comparison_revision += 1
 
     @property
     def fallback_model(self) -> Optional[BaseRecommender]:
@@ -146,6 +175,7 @@ class RecommendationService:
         else:
             self._fallback_dataset = None
         self._fallback_model = fallback
+        self._comparison_revision += 1
 
     @property
     def dataset(self) -> Any:
@@ -299,6 +329,7 @@ class RecommendationService:
         # Any new training attempt invalidates the previous service snapshot.
         # This prevents a failed retrain from leaving the old model/dataset
         # pair looking ready after the caller explicitly requested a change.
+        self._comparison_revision += 1
         self._train_dataset = None
         self._fallback_dataset = None
 
@@ -370,78 +401,26 @@ class RecommendationService:
                 fit_kwargs["verbose"] = True
             self._fit_model(new_model, self._train_dataset, fit_kwargs, "Replacement model")
         self._model = new_model
+        self._comparison_revision += 1
 
-    def compare_recommendations(
-        self,
-        raw_user_id: str,
-        model_names: Sequence[str],
-        top_k: int = 10,
-        exclude_played: bool = True,
-        genre_filter: Any = None,
-        max_price: Optional[float] = None,
-        *, extra_seen: Sequence[str] = (),
-    ) -> ComparisonResult:
-        """Compare registered models using the service's train snapshot and filters.
-
-        Shared input/user errors raise normally. Missing, unready, incompatible,
-        or failing models produce separate error entries. This method does not
-        train registered models or switch the primary model. A user without a
-        positive train profile cannot produce a meaningful model comparison.
-        """
-        snapshot = normalize_extra_seen(extra_seen)
-        raw_user_id = validate_id(raw_user_id, "raw_user_id")
-        top_k = validate_top_k(top_k)
-        if not isinstance(exclude_played, bool):
-            raise InvalidParameterError("exclude_played must be a boolean.")
-        criteria = parse_filter_criteria(genre_filter, max_price)
-        if isinstance(model_names, (str, bytes)) or not isinstance(model_names, Sequence) or not model_names:
-            raise InvalidParameterError("model_names must be a non-empty sequence of names.")
-        names = tuple(validate_id(name, "model name") for name in model_names)
-        if len(set(names)) != len(names):
-            raise InvalidParameterError("model_names must not contain duplicates.")
+    def _comparison(self):
         if self._train_dataset is None:
             raise ModelNotFittedError("Service must have a train dataset before comparing models.")
+        return ComparisonService([
+            load_slot(key, key, key, self._allow_cold_start_fallback,
+                      lambda: _RegisteredProvider(self, self._train_dataset, model))
+            for key, model in self._model_registry.items()
+        ])
 
-        # Shared user failures apply to the whole request. The single-model
-        # API retains its independent cold-start fallback behavior.
-        user_idx = self._user_idx(raw_user_id)
-        if not self._positive_items(user_idx):
-            raise ColdStartError(
-                f"User '{raw_user_id}' has no positive train interactions; "
-                "choose a user with a trained profile to compare models."
-            )
+    def list_models(self):
+        return self._comparison().list_models() if self._model_registry else ()
 
-        results: dict[str, ModelComparisonResult] = {}
-        for name in names:
-            model = self._model_registry.get(name)
-            try:
-                if model is None:
-                    raise ConfigurationError(f"Model '{name}' is not registered.")
-                if not model.is_fitted:
-                    raise ModelNotFittedError(f"Model '{name}' is not fitted.")
-                if not model_matches_dataset(model, self._train_dataset):
-                    raise DataValidationError(
-                        f"Model '{name}' dimensions/fingerprints do not match the service train dataset."
-                    )
-                rows = self._recommend_games_for_model(
-                    model, name, raw_user_id, top_k, exclude_played, criteria,
-                    shared_candidate_policy=True, extra_seen=frozenset(snapshot) if exclude_played else frozenset(),
-                )
-                results[name] = ModelComparisonResult(
-                    model_name=name, status="success", recommendations=tuple(rows),
-                    actual_model_name=model.name,
-                )
-            except RecSysError as exc:
-                results[name] = ModelComparisonResult(
-                    model_name=name, status="error", error_code=type(exc).__name__, error_message=str(exc)
-                )
-            except Exception:
-                logger.exception("Comparison failed for registered model %r", name)
-                results[name] = ModelComparisonResult(
-                    model_name=name, status="error", error_code="ModelExecutionError",
-                    error_message=f"Model '{name}' failed during recommendation.",
-                )
-        return ComparisonResult(user_id=raw_user_id, results=results, history_policy="train_plus_snapshot", extra_seen=snapshot)
+    def recommend_models(self, raw_user_id, *, model_keys=None, top_k=10, exclude_played=True,
+                         genre_filter=None, max_price=None, extra_seen=()):
+        return self._comparison().recommend_models(
+            raw_user_id, model_keys=model_keys, top_k=top_k, exclude_played=exclude_played,
+            genre_filter=genre_filter, max_price=max_price, extra_seen=extra_seen,
+        )
 
     def recommend_games(
         self,

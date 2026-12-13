@@ -1,6 +1,6 @@
 import streamlit as st
 
-from src.contracts.exceptions import ColdStartError, UnknownUserError
+from src.contracts.extensions import canonical_sha256
 from src.ui.components.id_selector import select_id
 from src.ui.components.error_handler import handle_ui_error
 from src.ui.components.game_card import render_comparison_card
@@ -16,12 +16,22 @@ def render_compare_view(service: UIRecommendationService) -> None:
         return
 
     st.caption("Cùng người chơi và bộ lọc. Điểm chỉ dùng để xếp hạng trong từng model.")
-    names = service.available_models
+    # Streamlit renders all tabs on startup, including tabs the user has not opened.
+    preview = getattr(service, "comparison_preview", ())
+    models = () if preview else service.list_models()
+    if not (preview or models):
+        st.info("Chưa đăng ký model để so sánh.")
+        return
+    names = preview or tuple(m.key for m in models)
+    labels = {name: name for name in preview} or {m.key: m.display_name for m in models}
+    for model in models:
+        if model.error:
+            st.caption(f"{model.display_name} · Không nạp được ({model.error.code})")
     users = user_id_options(service)
     model_col, user_col, count_col = st.columns([3, 2, 1])
     with model_col:
         selected_models = st.multiselect(
-            "Model", names, default=list(names[:3]), key="compare_models"
+            "Model", names, default=list(names[:3]), format_func=labels.get, key="compare_models"
         )
     with user_col:
         user_id = select_id("Người chơi", users, key="compare_user_select")
@@ -46,56 +56,58 @@ def render_compare_view(service: UIRecommendationService) -> None:
         max_price = price_value if limit_price else None
     exclude_played = next(filters).checkbox(
         "Loại game đã tương tác", value=True, key="compare_exclude",
-        help="Dùng cùng lịch sử train và tương tác mới trong phiên cho mọi model.",
+        help="Mỗi model loại các game trong lịch sử train của mình và lịch sử chung của phiên.",
     )
     submit_col = next(filters)
 
     snapshot_provider = getattr(service, "get_interaction_snapshot", None)
     snapshot = tuple(snapshot_provider(user_id)) if user_id.strip() and callable(snapshot_provider) else ()
+    submitted = submit_col.button("So sánh", key="compare_submit", type="primary", disabled=not selected_models)
+    saved = st.session_state.get("compare_saved_result")
+    if preview:
+        if not submitted and saved is None:
+            return
+        with st.spinner("Đang nạp các model so sánh..."):
+            models = service.list_models()
     request_key = (
         getattr(service, "mode", ""), tuple(names), user_id, tuple(selected_models),
+        tuple((m.key, m.model_id, m.display_name, m.status, canonical_sha256(m.provenance)) for m in models),
         top_k, exclude_played, tuple(genre_filter or ()), max_price, snapshot,
     )
-    saved = st.session_state.get("compare_saved_result")
     if saved is not None and saved[0] != request_key:
         st.session_state.pop("compare_saved_result", None)
         saved = None
         st.info("Đầu vào hoặc lịch sử đã thay đổi. Bấm So sánh để cập nhật kết quả.")
-    submitted = submit_col.button("So sánh", key="compare_submit", type="primary", disabled=not selected_models)
     if submitted:
         st.session_state.pop("compare_saved_result", None)
-        try:
-            with st.spinner("Đang lấy đề xuất..."):
-                comparison = service.compare_recommendations(
-                    raw_user_id=user_id,
-                    model_names=selected_models,
-                    top_k=top_k,
-                    exclude_played=exclude_played,
-                    genre_filter=genre_filter,
-                    max_price=max_price,
-                    extra_seen=snapshot,
-                )
-        except (ColdStartError, UnknownUserError):
-            st.warning("User này chưa có hồ sơ tương tác tích cực trong dữ liệu train. "
-                       "Hãy chọn user khác để so sánh các model.")
-            return
-
+        with st.spinner("Đang lấy đề xuất..."):
+            comparison = service.recommend_models(
+                user_id, model_keys=selected_models, top_k=top_k, exclude_played=exclude_played,
+                genre_filter=genre_filter, max_price=max_price, extra_seen=snapshot,
+            )
         st.session_state["compare_saved_result"] = (request_key, comparison)
     elif saved is not None:
         comparison = saved[1]
     else:
         return
 
-    entries = list(comparison.results.values())
+    entries = comparison.outcomes
+    scope = {"matched": "Cùng ngữ cảnh", "independent": "Độc lập", "unknown": "Chưa xác minh"}
+    st.caption(f"{scope[comparison.comparison_scope]} · {comparison.comparison_note}")
+    st.caption(f"{comparison.execution_mode} · {comparison.total_elapsed_seconds:.3f} giây")
+
     for start in range(0, len(entries), 3):
         group = entries[start:start + 3]
         for column, entry in zip(st.columns(len(group)), group):
             with column:
-                st.subheader(entry.model_name)
+                st.subheader(entry.model.display_name)
                 if entry.status == "error":
-                    st.error(f"{entry.error_code}: {entry.error_message}")
+                    st.error(f"{entry.error.phase} · {entry.error.code} · {entry.error.message}")
                     continue
+                if entry.fallback_used and entry.recommendations:
+                    st.info(f"Dùng gợi ý dự phòng từ {entry.recommendations[0].model_name}.")
                 st.caption(f"{len(entry.recommendations)} đề xuất")
+                st.caption(f"Thời gian đề xuất {entry.elapsed_seconds:.3f} giây")
                 if not entry.recommendations:
                     st.info("Không còn game phù hợp với điều kiện đã chọn.")
                 for recommendation in entry.recommendations:

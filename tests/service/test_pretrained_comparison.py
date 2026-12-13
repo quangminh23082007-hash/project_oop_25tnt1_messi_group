@@ -56,7 +56,10 @@ class GenreStubPretrained(StubPretrained):
 
     def recommend_games(self, user_id, *, top_k, exclude_played, genre_filter):
         assert genre_filter == ("action",)
-        return super().recommend_games(user_id, top_k=top_k, exclude_played=exclude_played)
+        if "Action" not in self.game_genres["g1"]:
+            return []
+        rows = super().recommend_games(user_id, top_k=top_k, exclude_played=exclude_played)
+        return [replace(rows[0], genres=self.game_genres["g1"])]
 
 
 @pytest.mark.parametrize("names", [("BPR", "TextBPR", "LightGCN"), ("TextBPR", "LightGCN", "BPR")])
@@ -87,10 +90,11 @@ def test_genre_filter_reports_disagreement_after_excluding_unsupported_model():
 
     result = service.compare_recommendations("u0", service.available_models, genre_filter="Action")
 
-    assert all(entry.status == "error" for entry in result.results.values())
     assert "Genre filtering is unavailable" in result.results["TextBPR"].error_message
-    for name in ("BPR", "LightGCN"):
-        assert "disagree on the games" in result.results[name].error_message
+    assert result.results["BPR"].status == "success"
+    assert result.results["LightGCN"].status == "success"
+    assert not result.results["LightGCN"].recommendations
+    assert service.recommend_models("u0", genre_filter="Action").comparison_scope == "independent"
 
 
 def test_comparison_accepts_public_metadata_without_model_internals():
@@ -209,19 +213,24 @@ def test_conflicting_sources_have_no_implicit_winner_and_do_not_block_single_sel
     for order in ({"Old": old, "New": new}, {"New": new, "Old": old}):
         service = PretrainedComparisonService(order)
         result = service.compare_recommendations("u0", ["Old", "New"])
-        assert all(row.error_code == "DataValidationError" for row in result.results.values())
-        assert set(service.configuration_errors) == {"Old", "New"}
+        assert result.results["Old"].error_code == "UnknownUserError"
+        assert result.results["New"].status == "success"
+        assert service.recommend_models("u0").comparison_scope == "unknown"
+        assert not service.configuration_errors
         assert service.compare_recommendations("u0", ["New"]).results["New"].status == "success"
 
 
-def test_pinning_source_still_requires_matching_history():
+def test_pinning_source_does_not_force_identical_history():
     first = StubPretrained("first")
     second = StubPretrained("second")
     second._seen = np.array([[0, 1]], dtype=np.int64)
     service = PretrainedComparisonService({"First": first, "Second": second},
                                           expected_data_fingerprint="same")
     result = service.compare_recommendations("u0", ["First", "Second"])
-    assert all(row.error_code == "DataValidationError" for row in result.results.values())
+    assert result.results["First"].status == "success"
+    # The second provider wrongly recommends its own seen item.
+    assert result.results["Second"].error_code == "DataValidationError"
+    assert service.recommend_models("u0", exclude_played=False).comparison_scope == "independent"
 
 
 @pytest.mark.parametrize("wrong_name", ["Popularity", ""])

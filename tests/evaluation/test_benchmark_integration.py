@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -117,6 +118,8 @@ class BenchmarkIntegrationTests(unittest.TestCase):
                 self.assertTrue(set(recommended).isdisjoint(excluded))
         self.assertEqual(read_csv(paths["skipped_users"]), [])
         recorded = json.loads(paths["run_config"].read_text(encoding="utf-8"))
+        self.assertEqual(recorded["artifacts"]["summary_sha256"],
+                         hashlib.sha256(paths["summary"].read_bytes()).hexdigest())
         self.assertIs(recorded["recomputed_metrics"], True)
         self.assertEqual(recorded["mode"], "benchmark")
         self.assertEqual(recorded["evaluation"]["history"], "train_seen")

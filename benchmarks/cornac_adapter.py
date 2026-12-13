@@ -1,6 +1,13 @@
+"""Cornac MostPop benchmark adapter for native and original legacy datasets.
+
+Fit Cornac on distinct positive TRAIN pairs, validate its returned mapping and
+scores, then cache the complete original-item score vector. Inference only
+gathers from this cache: it does not fit, filter history or query Cornac again.
+"""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence, Set
+from fractions import Fraction
 from importlib import import_module
 from numbers import Integral, Real
 from time import perf_counter
@@ -12,10 +19,12 @@ from src.contracts.exceptions import (
     ConfigurationError,
     DataValidationError,
     EmptyDatasetError,
+    InvalidParameterError,
     ModelNotFittedError,
     TrainingError,
 )
 from src.contracts.interfaces import BaseRecommender, InteractionDataset, checked_indices
+from src.contracts.extensions import ModelCapabilities, to_jsonable
 from src.evaluation.protocol import validate_interactions
 
 
@@ -67,10 +76,20 @@ def _cornac_mapping(
 
 
 def _cornac_scores(raw_scores: object, count: int) -> np.ndarray:
+    if np.ma.isMaskedArray(raw_scores) and np.any(np.ma.getmaskarray(raw_scores)):
+        raise DataValidationError("Cornac scores must not contain masked/missing values.")
     if isinstance(raw_scores, (str, bytes, bytearray, Mapping, Set)):
         raise DataValidationError("Cornac must return scores in item-mapping order.")
-    if isinstance(raw_scores, np.ndarray) and raw_scores.ndim != 1:
-        raise DataValidationError("Cornac scores must be one-dimensional.")
+    if isinstance(raw_scores, np.ndarray):
+        if raw_scores.ndim != 1 or raw_scores.shape != (count,):
+            raise DataValidationError("Cornac score count/shape does not match its item mapping.")
+        if raw_scores.dtype.kind in "fiu":
+            scores = np.array(raw_scores, copy=True, subok=False)
+            if not np.isfinite(scores).all() or (scores < 0).any():
+                raise DataValidationError("MostPop scores must be finite and nonnegative.")
+            return scores
+        if raw_scores.dtype.kind != "O":
+            raise DataValidationError("Cornac scores must be real numbers without bool.")
 
     try:
         values = tuple(raw_scores)
@@ -79,17 +98,73 @@ def _cornac_scores(raw_scores: object, count: int) -> np.ndarray:
 
     if len(values) != count:
         raise DataValidationError("Cornac score count does not match its item mapping.")
-    if any(isinstance(value, bool) or not isinstance(value, Real) for value in values):
+    if any(isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) for value in values):
         raise DataValidationError("Cornac scores must be real numbers without bool.")
 
+    # Homogeneous arrays preserve int64/uint64 and floating precision. For a
+    # mixed scalar sequence, use exact rational comparisons instead of merging
+    # distinct large integers into a float64 tie.
     try:
-        scores = np.asarray(values, dtype=float)
-    except (TypeError, ValueError, OverflowError) as error:
+        if all(isinstance(value, Integral) for value in values):
+            integers = tuple(int(value) for value in values)
+            scores = np.asarray(integers)
+            if scores.dtype.kind not in "iuO":
+                # NumPy may infer float64 for a signed/unsigned boundary mix.
+                # Rebuild from the original integers, never the rounded array.
+                scores = np.asarray(integers, dtype=object)
+        elif all(isinstance(value, (float, np.floating)) for value in values):
+            scores = np.asarray(values)
+        else:
+            keys = []
+            for value in values:
+                if isinstance(value, Integral):
+                    keys.append(int(value))
+                else:
+                    numerator, denominator = value.as_integer_ratio()
+                    keys.append(Fraction(int(numerator), int(denominator)))
+            scores = np.asarray(keys, dtype=object)
+    except (AttributeError, TypeError, ValueError, OverflowError, ZeroDivisionError) as error:
         raise DataValidationError("Cornac scores must be finite real numbers.") from error
 
-    if not np.isfinite(scores).all() or (scores < 0).any():
+    if ((scores.dtype.kind != "O" and not np.isfinite(scores).all())
+            or (scores < 0).any()):
         raise DataValidationError("MostPop scores must be finite and nonnegative.")
-    return scores
+    return scores.copy()
+
+
+def _score_indices(item_ids, num_items):
+    if isinstance(item_ids, (str, bytes, bytearray, Mapping, Set)):
+        raise InvalidParameterError("item_ids must be an ordered sequence of internal indices.")
+    if np.ma.isMaskedArray(item_ids) and np.any(np.ma.getmaskarray(item_ids)):
+        raise InvalidParameterError("item_ids must not contain masked/missing indices.")
+    return checked_indices(item_ids, num_items)
+
+
+def _top_positions(scores, top_k):
+    # Input candidates are in ascending original item-index order. Preserve
+    # that tie order without negating unsigned or minimum signed integers.
+    order = np.argsort(scores, kind="stable")
+    ordered = scores[order]
+    starts = np.concatenate((np.array([0], dtype=np.intp),
+                             np.flatnonzero(ordered[1:] != ordered[:-1]) + 1))
+    ends = np.concatenate((starts[1:], np.array([len(scores)], dtype=np.intp)))
+    wanted = min(top_k, len(scores))
+    positions = []
+    for lo, hi in zip(starts[::-1], ends[::-1]):
+        positions.extend(order[lo:hi][:wanted - len(positions)].tolist())
+        if len(positions) == wanted:
+            break
+    return positions
+
+
+def _legacy_mapping(dataset, prepared, users, items):
+    if (_integer(getattr(dataset, "num_users", None), "Cornac num_users", 1) != prepared.num_users
+            or _integer(getattr(dataset, "num_items", None), "Cornac num_items", 1) != prepared.num_items):
+        raise DataValidationError("Cornac dataset dimensions changed the original mapping.")
+    actual_users = _cornac_mapping(getattr(dataset, "uid_map", None), set(users), "uid_map")
+    actual_items = _cornac_mapping(getattr(dataset, "iid_map", None), set(items), "iid_map")
+    if actual_users != users or actual_items != items:
+        raise DataValidationError("Cornac changed the original legacy ID order.")
 
 
 class CornacMostPopAdapter(BaseRecommender):
@@ -129,6 +204,13 @@ class CornacMostPopAdapter(BaseRecommender):
     def positive_threshold(self) -> float:
         return 1.0
 
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return ModelCapabilities(
+            can_fit=True, can_score_items=True, can_rank_items=True,
+            can_score_global=True, requires_item_features=False,
+        )
+
     def _invalidate(self) -> None:
         self._is_fitted = False
         self._num_users = 0
@@ -143,6 +225,8 @@ class CornacMostPopAdapter(BaseRecommender):
         self.fit_seconds = 0.0
         self.load_seconds = 0.0
         self._cornac_version = None
+        self.fit_performed = False
+        self._fit_boundary = None
 
     def fit_legacy(self, prepared) -> CornacMostPopAdapter:
         from .legacy_adapter import LegacyPrepared
@@ -161,14 +245,16 @@ class CornacMostPopAdapter(BaseRecommender):
             dataset = cornac.data.Dataset(
                 num_users=prepared.num_users,
                 num_items=prepared.num_items,
-                uid_map=user_map,
-                iid_map=item_map,
+                uid_map=user_map.copy(),
+                iid_map=item_map.copy(),
                 uir_tuple=(positives[:, 0], positives[:, 1], np.ones(len(positives), dtype=float)),
                 seed=self.seed,
             )
+            _legacy_mapping(dataset, prepared, user_map, item_map)
             model = cornac.models.MostPop(name=self.name)
             model.fit(dataset)
-            scores = _cornac_scores(model.score(0), prepared.num_items)
+            _legacy_mapping(dataset, prepared, user_map, item_map)
+            scores = _cornac_scores(model.score(int(positives[0, 0])), prepared.num_items)
             scores.flags.writeable = False
             self._model = model
             self._user_map = user_map
@@ -179,6 +265,8 @@ class CornacMostPopAdapter(BaseRecommender):
             self.data_fingerprint = prepared.data_fingerprint
             self.fit_seconds = perf_counter() - started
             self._cornac_version = getattr(cornac, "__version__", None)
+            self.fit_performed = True
+            self._fit_boundary = "legacy_benchmark"
             self._is_fitted = True
             return self
         except BaseException as error:
@@ -192,21 +280,38 @@ class CornacMostPopAdapter(BaseRecommender):
     def rank_items(self, user_id, *, top_k, seen_items):
         from .legacy_adapter import _seen_indices
 
-        if not self.is_fitted or self._global_scores is None or self.data_fingerprint is None:
-            raise ModelNotFittedError("Call fit_legacy before rank_items.")
+        if not self.is_fitted or self._global_scores is None:
+            raise ModelNotFittedError("Call fit or fit_legacy before rank_items.")
         self._check_user(user_id)
         top_k = _integer(top_k, "top_k", 1)
         seen = _seen_indices(seen_items, self.num_items)
-        candidates = np.fromiter((item for item in range(self.num_items) if item not in seen), dtype=np.int64)
-        order = np.lexsort((candidates, -self._global_scores[candidates]))[:top_k]
-        return tuple(ScoredItem(int(candidates[index]), float(self._global_scores[candidates[index]]))
-                     for index in order)
+        mask = np.ones(self.num_items, dtype=bool)
+        if seen:
+            mask[np.fromiter(seen, dtype=np.int64, count=len(seen))] = False
+        candidates = np.flatnonzero(mask)
+        if not len(candidates):
+            return ()
+        scores = self.score_global(candidates)
+        order = _top_positions(scores, top_k)
+        return tuple(ScoredItem(
+            int(candidates[index]),
+            scores[index].item() if isinstance(scores[index], np.generic) else scores[index],
+        ) for index in order)
 
     def metadata(self):
         return {"name": self.name, "class": "cornac.models.MostPop", "config": self.config(),
                 "cornac_version": self._cornac_version, "data_fingerprint": self.data_fingerprint,
+                "identity_profile": ("legacy_prepared" if self._fit_boundary == "legacy_benchmark" else
+                                     "native_dataset_v1" if self._fit_boundary == "native_benchmark" else None),
+                "mapping_fingerprint": self.mapping_fingerprint, "train_fingerprint": self.train_fingerprint,
                 "num_users": self.num_users, "num_items": self.num_items,
-                "fit_seconds": self.fit_seconds, "load_seconds": self.load_seconds,
+                "fit_seconds": self.fit_seconds if self.fit_performed else None,
+                "load_seconds": self.load_seconds, "fit_performed": self.fit_performed,
+                "fit_boundary": self._fit_boundary, "capabilities": to_jsonable(self.capabilities),
+                "score_source": "cornac.models.MostPop.score" if self.is_fitted else None,
+                "score_dtype": str(self._global_scores.dtype) if self._global_scores is not None else None,
+                "score_policy": "distinct_positive_train_users_per_item",
+                "zero_train_item_policy": "zero_popularity",
                 "training_feedback": "distinct positive original TRAIN pairs"}
 
     def fit(
@@ -218,6 +323,7 @@ class CornacMostPopAdapter(BaseRecommender):
         verbose: bool = False,
     ) -> CornacMostPopAdapter:
         self._invalidate()
+        started = perf_counter()
 
         try:
             if validation_score is not None:
@@ -255,10 +361,13 @@ class CornacMostPopAdapter(BaseRecommender):
                 {item_id for _, item_id, _ in rows},
                 "iid_map",
             )
+            if (_integer(getattr(cornac_dataset, "num_users", None), "Cornac num_users", 1) != len(user_map)
+                    or _integer(getattr(cornac_dataset, "num_items", None), "Cornac num_items", 1) != len(item_map)):
+                raise DataValidationError("Cornac dataset dimensions do not match its validated positive-train mapping.")
 
             reference_user = min(user_map.values())
             known_scores = _cornac_scores(model.score(reference_user), len(item_map))
-            global_scores = np.zeros(int(train_dataset.num_items), dtype=float)
+            global_scores = np.zeros(int(train_dataset.num_items), dtype=known_scores.dtype)
 
             for item_id, cornac_index in item_map.items():
                 global_scores[int(item_id)] = known_scores[cornac_index]
@@ -273,6 +382,10 @@ class CornacMostPopAdapter(BaseRecommender):
             self._num_items = int(train_dataset.num_items)
             self._mapping_fingerprint = train_dataset.mapping_fingerprint
             self._train_fingerprint = train_dataset.fingerprint
+            self.fit_seconds = perf_counter() - started
+            self._cornac_version = getattr(cornac, "__version__", None)
+            self.fit_performed = True
+            self._fit_boundary = "native_benchmark"
             self._is_fitted = True
             return self
 
@@ -289,11 +402,15 @@ class CornacMostPopAdapter(BaseRecommender):
         user_id: int,
         item_ids: Sequence[int] | np.ndarray,
     ) -> np.ndarray:
-        if not self.is_fitted or self._global_scores is None:
-            raise ModelNotFittedError("Call fit before score_items.")
-
+        self._check_fitted()
         self._check_user(user_id)
-        indices = checked_indices(item_ids, self.num_items)
+        return self.score_global(item_ids)
+
+    def score_global(self, item_ids: Sequence[int] | np.ndarray) -> np.ndarray:
+        """Return cached global scores in exact candidate order, without filtering."""
+        if not self.is_fitted or self._global_scores is None:
+            raise ModelNotFittedError("Call fit or fit_legacy before scoring.")
+        indices = _score_indices(item_ids, self.num_items)
         return self._global_scores[indices].copy()
 
     def config(self) -> dict[str, object]:

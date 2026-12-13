@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from src.contracts.exceptions import (
-    ColdStartError, InvalidParameterError, ModelNotFittedError, UnknownUserError,
+    InvalidParameterError, ModelNotFittedError,
 )
 from src.models import BPRMatrixFactorization, PopularityRecommender
 from src.service.recommendation_service import RecommendationService
@@ -78,20 +78,19 @@ class TestModelComparison(unittest.TestCase):
         self.assertEqual(result.results["Custom"].status, "success")
         self.assertTrue(all(row.game_id not in {"g0", "g1"} for row in result.results["Custom"].recommendations))
 
-    def test_failure_unregistered_and_mismatched_models_do_not_lose_other_results(self):
+    def test_failure_and_mismatched_models_do_not_lose_other_results(self):
         self.service.register_model("Broken", FailingModel("Broken").fit(self.data))
         mismatched_data = StubDataset(mapping_fingerprint="another-mapping")
         self.service.register_model("WrongMapping", StubModel("WrongMapping").fit(mismatched_data))
         changed_train = StubDataset(fingerprint="another-train")
         self.service.register_model("WrongTrain", StubModel("WrongTrain").fit(changed_train))
         self.service.register_model("Unfitted", StubModel("Unfitted"))
-        with self.assertLogs("src.service.recommendation_service", level="ERROR"):
+        with self.assertLogs("src.service.model_comparison", level="ERROR"):
             result = self.service.compare_recommendations(
-                "u0", ["Broken", "Absent", "WrongMapping", "WrongTrain", "Unfitted", "BPR"]
+                "u0", ["Broken", "WrongMapping", "WrongTrain", "Unfitted", "BPR"]
             )
         self.assertEqual(result.results["BPR"].status, "success")
         self.assertEqual(result.results["Broken"].error_code, "ModelExecutionError")
-        self.assertEqual(result.results["Absent"].error_code, "ConfigurationError")
         self.assertEqual(result.results["Unfitted"].error_code, "ModelNotFittedError")
         for name in ("WrongMapping", "WrongTrain"):
             self.assertEqual(result.results[name].error_code, "DataValidationError")
@@ -101,6 +100,7 @@ class TestModelComparison(unittest.TestCase):
             {"raw_user_id": ""},
             {"top_k": 0},
             {"model_names": []},
+            {"model_names": ["Absent", "BPR"]},
             {"model_names": ["BPR", "BPR"]},
             {"model_names": "BPR"},
             {"model_names": ["BPR", " "]},
@@ -114,24 +114,28 @@ class TestModelComparison(unittest.TestCase):
                 self.service.compare_recommendations(**{
                     "raw_user_id": "u0", "model_names": ["BPR"], **bad,
                 })
-        with self.assertRaises(UnknownUserError):
-            self.service.compare_recommendations("absent-user", ["BPR"])
-        with self.assertRaises(ColdStartError):
-            self.service.compare_recommendations("u2", ["BPR"])
 
-    def test_comparison_rejects_cold_start_even_when_single_model_uses_fallback(self):
+    def test_cold_start_is_a_slot_error_when_disabled(self):
+        for user, code in (("absent-user", "UnknownUserError"), ("u2", "ColdStartError")):
+            result = self.service.recommend_models(user, model_keys=["BPR"])
+            self.assertEqual(result.outcomes[0].error.code, code)
+            self.assertEqual(result.outcomes[0].error.phase, "recommend")
+
+    def test_comparison_preserves_actual_fallback_identity(self):
         fallback = StubPopularityRecommender().fit(self.data)
         service = RecommendationService(
             self.bpr, train_dataset=self.data,
             model_registry={"BPR": self.bpr, "LightGCN": self.lightgcn},
             fallback_model=fallback, allow_cold_start_fallback=True,
         )
-        with patch.object(fallback, "score_global") as scores:
-            with self.assertRaises(ColdStartError):
-                service.compare_recommendations("u2", ["BPR", "LightGCN"], top_k=3)
-            with self.assertRaises(UnknownUserError):
-                service.compare_recommendations("new-user", ["BPR", "LightGCN"], top_k=2)
-            scores.assert_not_called()
+        for user in ("u2", "new-user"):
+            result = service.recommend_models(user, top_k=2)
+            for entry in result.outcomes:
+                self.assertEqual(entry.status, "ok")
+                self.assertTrue(entry.fallback_used)
+                self.assertEqual(len(entry.recommendations), 2)
+                self.assertTrue(all(row.is_fallback and row.model_name == "Popularity"
+                                    for row in entry.recommendations))
         self.assertTrue(service.recommend_games("u2", top_k=1)[0].is_fallback)
 
     def test_real_bpr_and_popularity_adapters_share_dataset(self):
