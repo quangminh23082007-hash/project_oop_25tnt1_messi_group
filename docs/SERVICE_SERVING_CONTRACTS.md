@@ -41,11 +41,12 @@ history remain separate. `UIServiceAdapter` freezes the facade's runtime history
 once per comparison and passes that snapshot to every model. Explicit
 `extra_seen` supplies a caller-owned request snapshot.
 
-Comparison validates the result's executing model identity and rejects fallback.
-Invalid ranks, unknown, duplicate or excluded IDs, nonfinite scores and excess
-rows produce a per-model error. The selected models must agree on source,
-ordered mapping and train history. The optional expected source fingerprint
-lets the application reject a stale bundle independently.
+Comparison uses the v2.1 `list_models()` and `recommend_models()` API. A slot
+with fallback enabled can return successful Popularity rows for an unknown user.
+Invalid ranks, duplicates, excluded IDs, nonfinite scores and excess rows produce
+a per-model error. Each bundle validates its own source, mappings and history.
+Differences between valid sources affect the scope of successful outcomes.
+An explicit expected fingerprint can reject a stale bundle independently.
 
 The comparator reads the verified history (including explicit empty history)
 from its normalized metadata. Foreign providers' mapping and history are

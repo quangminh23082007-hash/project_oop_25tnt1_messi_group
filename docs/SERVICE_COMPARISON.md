@@ -1,155 +1,143 @@
-# Service: so sánh đề xuất của nhiều model
+# So sánh đề xuất và đọc kết quả đánh giá
 
-Đây là API mở rộng cho Phase 2, bổ sung trên contract `BaseRecommender` và
-`RecommendationService` hiện có. Các chữ ký `fit`, `score_items`, `recommend`,
-`recommend_games`, `train`, `evaluate_model` và DTO `RecommendationResult` được giữ nguyên.
-DTO mới chỉ định nghĩa tại `src/contracts/dto.py` và được export từ `src.contracts`.
+Service và UI dùng [Contracts Extension v2.1, mục 14](CONTRACTS_EXTENSION.md),
+[DTO chung](../src/contracts/extensions.py) và [protocol chung](../src/contracts/interfaces.py).
+Bản dùng để tích hợp là `59d1e96` của Evaluation. API một model vẫn giữ nguyên.
 
-## Điều kiện tích hợp Model
+## Gọi Service từ Python
 
-- Model kế thừa `src.contracts.BaseRecommender`, đã fit hoặc nạp sẵn.
-- Dimensions, `mapping_fingerprint`, `train_fingerprint` khớp dataset train của Service.
-- `score_items(user_id, item_ids)` nhận chỉ số nội bộ, giữ nguyên thứ tự candidate,
-  trả vector điểm hữu hạn có đúng độ dài. Dùng helper `BaseRecommender.recommend`
-  để giữ quy tắc lọc lịch sử và hòa điểm theo internal item ID tăng dần.
-- Cùng dataset/mapping không bắt buộc là cùng Python object; so sánh fingerprints.
-- Service không triển khai LightGCN, không tự train các model trong registry.
-
-## Gọi API
-
-Ví dụ dưới đây giả sử `bpr_model`, `popularity_model`, `lightgcn_model` đã được
-train/nạp đúng `train_dataset`. BPR/Popularity có implementation trong repo;
-LightGCN do team Model cung cấp.
+Ví dụ dùng hai bundle CPU format 3 đã cài trong thư mục dự án. Mỗi slot có
+key duy nhất và có thể đặt tên hiển thị riêng. Loader chỉ dùng model đã train.
 
 ```python
-from dataclasses import asdict
-from src.service import RecommendationService
+from src.contracts import ComparisonServiceConfig, ServingModelSpec, ModelSpec
+from src.service import load_comparison_service
 
-service = RecommendationService(
-    model=bpr_model,
-    train_dataset=train_dataset,
-    model_registry={
-        "BPR": bpr_model,
-        "Popularity": popularity_model,
-        "LightGCN": lightgcn_model,
-    },
-)
+config = ComparisonServiceConfig(models=(
+    ServingModelSpec("baseline", ModelSpec(
+        "bpr", "BPR", "1", {}, "pretrained", "artifacts/models/bpr/cpu",
+    ), allow_cold_start_fallback=True),
+    ServingModelSpec("text", ModelSpec(
+        "text_bpr", "TextBPR", "1", {}, "pretrained", "artifacts/models/text_bpr/cpu",
+    ), allow_cold_start_fallback=False),
+))
+service = load_comparison_service(config)
+for info in service.list_models():
+    print(info.key, info.status, info.load_seconds, info.error)
 
-comparison = service.compare_recommendations(
-    raw_user_id="u123",
-    model_names=["BPR", "Popularity", "LightGCN"],
-    top_k=5,
-    exclude_played=True,
-    genre_filter=None,
-    max_price=None,
-    extra_seen=("game-reviewed-after-training",),
+comparison = service.recommend_models(
+    "new-user", model_keys=["text", "baseline"], top_k=5, extra_seen=("570",),
 )
-payload = asdict(comparison)  # có thể json.dumps(payload)
-for name, outcome in comparison.results.items():
-    if outcome.status == "success":
-        print(name, outcome.actual_model_name, outcome.recommendations)
+print(comparison.comparison_scope, comparison.comparison_note)
+for outcome in comparison.outcomes:
+    if outcome.error:
+        print(outcome.model.key, outcome.error.phase, outcome.error.code)
     else:
-        print(name, outcome.error_code, outcome.error_message)
+        print(outcome.model.display_name, outcome.fallback_used, outcome.recommendations)
 ```
 
-Model chính chỉ phục vụ API `recommend_games()`; registry chỉ chứa model được
-đăng ký tường minh để so sánh. Ví dụ trên cố ý đăng ký cả BPR vào registry.
+`load_serving_model` hỗ trợ các ID đã đăng ký trong [catalog](../src/pretrained_catalog.py).
+Bundle format 3 dùng config version `"1"` và parameters rỗng. Model ID lạ, format
+sai, file thiếu hoặc metadata hỏng tạo lỗi `load` của slot đó. Config chung sai
+hoặc yêu cầu chạy song song bị từ chối trước khi nạp.
+
+## Quy tắc xử lý
+
+- `list_models()` liệt kê cả slot lỗi. `is_ready` của facade so sánh cho biết ít nhất
+  một slot sẵn sàng. Dù tất cả lỗi, yêu cầu hợp lệ vẫn trả đủ các outcome.
+- `model_keys=None` chọn theo thứ tự cấu hình. Key trùng, lạ, danh sách rỗng,
+  user ID trống, K hoặc bộ lọc sai đều là lỗi chung. Một lần gọi dùng một bản
+  lịch sử phiên bất biến. Mỗi provider tự ánh xạ raw ID.
+- Model không hỗ trợ bộ lọc, thiếu hồ sơ khi tắt fallback, trả rank sai, điểm
+  không hữu hạn hay game bị loại sẽ báo lỗi trong cột tương ứng. Mỗi output
+  được kiểm tra trước khi ghép. Danh sách rỗng có thể là thành công.
+- Header lấy từ `display_name`. Khi dùng fallback, dòng kết quả giữ
+  `model_name="Popularity"` và `is_fallback=True`. Với phản hồi rỗng chưa biết
+  nguồn, `fallback_used=None`. Benchmark offline giữ chính sách warm-start riêng.
+- Chỉ tính phạm vi trên các outcome thành công. Dưới hai kết quả là `unknown`.
+  Khác biệt đã xác minh về nguồn, mapping, train, lịch sử, tập ứng viên hoặc
+  catalog cho `independent`. Thiếu bằng chứng cho `unknown`. Chỉ dùng `matched`
+  khi đủ căn cứ khớp toàn bộ. Điểm dự đoán chỉ dùng để xếp hạng trong từng cột.
+- `RecommendationService` dùng registry các model đã fit trên cùng train. Model
+  đó phải khớp dataset của chính registry. Các bundle pretrained độc lập có thể
+  có mapping khác nhau. Không dùng chỉ số nội bộ của bundle A với bundle B.
+- `available_models` và `compare_recommendations(..., model_names=...)` dành cho
+  code cũ. Hàm cũ chuyển từ `RecommendationComparison` thành `ComparisonResult`.
+  Tính năng mới nên dùng `recommend_models` để có scope, thời gian và phase lỗi.
+
+## Cấu hình ứng dụng
+
+- Mặc định các slot pretrained chạy tuần tự và tắt fallback trong phần so sánh.
+  Đặt `RECSYS_COMPARISON_FALLBACK_MODELS=BPR,TextBPR` trước khi khởi động để
+  cho phép fallback riêng hai slot đó. Toggle của tab Đối chuẩn chỉ thay đổi
+  service một model trong phiên pretrained. Chế độ Demo dùng cờ của registry demo.
+- `RECSYS_COMPARISON_DATA_FINGERPRINT` có thể khóa nguồn mong đợi. Một bundle
+  khác nguồn đã khóa sẽ lỗi khi nạp. Không tự chọn bundle đầu tiên làm chuẩn.
+- Giá lấy từ `artifacts/catalog/game_prices.json` theo ID gốc và USD.
+  Thể loại lấy từ `genres` của từng catalog. Giá tối đa 0 chỉ chọn game miễn phí.
+- Chọn lại mô hình, thay đổi lịch sử, bộ lọc hoặc nguồn sẽ xóa kết quả cũ.
+  Khi gọi `register_model(..., replace=True)`, `swap_model()`, `train()` hoặc thay
+  fallback qua Service, revision thay đổi để UI bỏ kết quả đã lưu, kể cả giữ tên model.
+  Sau khi thay file bundle trên đĩa, khởi động lại ứng dụng.
+
+## Đọc benchmark
 
 ```python
-service.available_models                      # tuple tên theo thứ tự đăng ký
-service.register_model("LightGCN", lightgcn_model)
-service.register_model("LightGCN", replacement, replace=True)
+from src.service import BenchmarkReportReader
+
+reader = BenchmarkReportReader("results/benchmark")
+for info in reader.list_runs():
+    view = reader.load_run(info.run_id)
+    print(info.schema_version, info.comparison_key, view.score_rows)
 ```
 
-Đăng ký không train và chưa khẳng định model sẵn sàng. Kiểm tra readiness/mapping
-diễn ra trong từng lần so sánh để model lỗi không làm mất kết quả model khác.
-Tên trùng với object khác bị từ chối, trừ khi đặt `replace=True`.
-`swap_model()` chỉ đổi model chính dùng cho API một model; registry giữ nguyên
-để tên thuật toán không bị đổi nghĩa. Dùng `register_model(..., replace=True)`
-khi muốn cập nhật riêng model gắn với một tên trong registry.
-`train()` vẫn train model chính/fallback; các model khác cần được chuẩn bị riêng.
+Reader chỉ đọc báo cáo đã lưu. Với `evaluation_report/2.0`, manifest phải
+`completed`, có cùng run ID và xác minh tên, kích thước, SHA-256 của cả bảy
+payload. Reader tính lại khóa so sánh từ protocol, cohort, lịch sử, tập ứng viên
+và định nghĩa chỉ số. Với AUC, reader đối chiếu ID người dùng, số mẫu và lý do
+không tính được với các bảng tổng hợp và cấu hình. Bảng xếp hạng phải khớp
+danh sách người dùng và trung bình từng chỉ số. Các dòng cohort phải khớp
+metadata và tổng hợp của lần chạy. Báo cáo không có người đủ điều kiện và
+báo cáo chỉ có chỉ số xếp hạng vẫn được đọc.
+Bản lỗi được liệt kê trong `reader.errors`. Báo cáo đã xác minh được
+ưu tiên trước legacy, theo thời điểm tạo ghi trong config. Có thể chọn một lần
+chạy bằng `RECSYS_BENCHMARK_SUMMARY` trỏ tới `summary.csv`.
 
-## Kết quả và lỗi
+Bảng xếp hạng dùng K. AUC có số người dùng tính được, số không tính được và lý do.
+AUC bằng 0 vẫn hiển thị 0. UI tách điều kiện so sánh offline khỏi việc khớp các
+checkpoint đang cài. Model được train trong lần chạy như Cornac không mặc nhiên
+có checkpoint trên máy. Reader không suy diễn độ phủ AUC cho báo cáo cũ.
 
-`ComparisonResult.user_id` là ID gốc đã chuẩn hóa khoảng trắng.
-`results` là dict giữ đúng thứ tự `model_names`, với mỗi entry là `ModelComparisonResult`:
+`save_results()` mặc định giữ nguyên cấu hình truyền vào. Riêng runner
+`benchmarks.run_pretrained` dùng `bind_summary=True` để gắn SHA-256 của
+`summary.csv` vào bản xuất legacy. Writer Phase 2 dùng manifest của Evaluation.
 
-| Trường | Ý nghĩa |
-| --- | --- |
-| `model_name` | Tên đăng ký được yêu cầu |
-| `status` | `success` hoặc `error` |
-| `recommendations` | Tuple các `RecommendationResult`; rỗng khi lỗi hoặc hết candidate hợp lệ |
-| `actual_model_name` | Tên thuật toán thật của object; có thể khác tên đăng ký |
-| `is_fallback` | Luôn là `False` ở API so sánh; giữ trường để DTO có thể mở rộng |
-| `error_code`, `error_message` | Thông tin lỗi riêng của entry; `None` nếu thành công |
-
-Trong `RecommendationResult` của API so sánh, `model_name` là tên registry để
-khớp tiêu đề cột UI; tên thuật toán bên trong model ở `actual_model_name`.
-
-- User ID rỗng, K/bộ lọc sai, danh sách model rỗng/sai kiểu/trùng tên: raise
-  `InvalidParameterError` cho toàn yêu cầu, trước khi chạy model.
-- Service chưa gắn dataset: raise `ModelNotFittedError` cho toàn yêu cầu.
-- User ngoài mapping raise `UnknownUserError`; user không có positive train raise
-  `ColdStartError` cho toàn yêu cầu, kể cả khi API một model cho phép fallback.
-- Model chưa đăng ký: entry lỗi `ConfigurationError`.
-- Model chưa fitted: entry lỗi `ModelNotFittedError`.
-- Model fitted nhưng dimensions/mapping/train khác: entry lỗi `DataValidationError`.
-- Exception nghiệp vụ khi chạy model: entry dùng tên exception chung.
-- Exception bất ngờ: entry `ModelExecutionError`, chi tiết traceback ghi vào Python logging.
-
-Không đủ K hoặc không còn game phù hợp vẫn là `success`. Lọc mọi lịch sử positive
-và negative khi `exclude_played=True`; giá chưa rõ bị loại nếu có lọc giá.
-Hai API một model và nhiều model dùng cùng hàm xếp hạng/lọc/ánh xạ DTO.
-Không khởi tạo lại Service hoặc kiểm tra toàn bộ dataset cho mỗi model mỗi request.
-
-API so sánh không chấm fallback vì như vậy các cột có thể giống nhau dù gắn tên
-những thuật toán khác nhau. `recommend_games()` vẫn giữ fallback toàn cục hiện có
-cho một model, kể cả khi so sánh từ chối user đó. Không dùng user 0 thay cho user lạ.
-
-## UI và luồng pretrained v1.1
-
-UI có tab **So sánh model**, thông qua capability tùy chọn `UIComparisonService`.
-`UIRecommendationService` cũ giữ nguyên. `UIServiceAdapter` chuyển tiếp API mới
-khi backend hỗ trợ; backend cũ báo không hỗ trợ và không hiện nút chạy so sánh.
-
-Demo explicitly registers its two illustrative models and supports user/model/K/filter selection. The BPR, TextBPR, and LightGCN flow uses a separate `PretrainedComparisonService` that verifies each bundle's declared data fingerprint, ordered user/item mappings, and interaction history.
-The selected mode's bundle is loaded at startup for single-model tabs. If that bundle is missing or invalid, the UI still opens; single-model actions report that mode as unavailable, while the comparison tab can still use other installed bundles. A successfully loaded selected model is reused for comparison.
-Comparison loads the remaining bundles lazily and reports load and metadata failures per model.
-Without an explicit source, selections with mutually incompatible fingerprints, mappings
-or train history report a conflict for each incompatible bundle. The selection order
-has no effect. Set `RECSYS_COMPARISON_DATA_FINGERPRINT` to the expected fingerprint
-from the training manifest to reject a bundle from a different source while serving
-bundles that match it. The mapping and history checks still apply. A compatible model
-can run on its own when another model fails. Users must be mapped in the eligible
-selection, and returned rows must carry the identity of their executing model.
-Declared metadata establishes consistency between bundles. Establishing the original data source
-also requires verifying the training manifest and artifacts. These bundles use the legacy pretrained interface.
-
-Genre filtering uses the bundle catalog's explicit `genres` field. Price filtering uses the shared USD
-catalog at `artifacts/catalog/game_prices.json`, keyed by original game ID. When filtering by genre,
-a model with missing genre metadata returns its own error. The remaining models must agree on the
-games matching the selected genres.
-
-Điểm giữa các model không có chung thang đo. Màn hình này so sánh danh sách đề xuất;
-benchmark Recall/NDCG/AUC trên cùng protocol thuộc luồng Evaluation riêng.
-
-The compact dataset validator checks interaction order, bounds and user offsets in
-chunks. It avoids materializing interaction objects and building per-user history
-copies. Foreign datasets use a packed key/label array to compare their public
-histories with the interaction rows. This still needs O(interactions) extra space.
-
-## Kiểm chứng
+## Kiểm thử
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -B -m pytest -q tests/service tests/ui tests/evaluation
 ```
 
-Test gồm lỗi riêng từng model, readiness/fingerprints, cold-start tách khỏi fallback,
-lọc thiếu K/rỗng, candidate order, API một model, đăng ký/thay model, BPR/Popularity
-thật trên fixture nhỏ, và thao tác UI bằng Streamlit AppTest.
-Các test UI đồng bộ dùng idle event loop không mở socket; không kiểm tra network
-server, JavaScript trong trình duyệt hoặc tác vụ async.
+Trên Windows, khi Python 3.10 nhận đường dẫn `TEMP` dạng rút gọn như
+`TRUNGH~1`, test của Evaluation có thể so sánh đường dẫn này với tên đầy đủ
+do writer trả về. Lệnh dưới chuẩn hóa thư mục tạm riêng cho tiến trình test,
+giữ nguyên cấu hình hệ thống và các assertion.
 
+```powershell
+@'
+import os, pathlib, subprocess, sys
+env = os.environ.copy()
+for key in ("TEMP", "TMP", "TMPDIR"):
+    if env.get(key):
+        env[key] = str(pathlib.Path(env[key]).resolve())
+args = [sys.executable, "-B", "-m", "pytest", "-q", "tests/service", "tests/ui", "tests/evaluation"]
+sys.exit(subprocess.call(args, env=env))
+'@ | .\.venv\Scripts\python.exe -B -
+```
+
+Bộ test dùng bundle nhỏ và Streamlit AppTest. Chạy lại trên bản ghép Evaluation
+để kiểm tra cả writer 2.0. Việc hỗ trợ LightGCN compact của Service không tự
+đăng ký LightGCN với registry đánh giá native.
 
 ## Session state and interaction storage
 
@@ -190,54 +178,6 @@ account persistence because it has no authentication flow.
 The single recommendation view uses an explicit price-filter checkbox. Disabled
 means `None`. Enabled with zero means free games only. The UI enables the two filters
 independently based on the metadata available for the current mode.
-
-Tests use package imports and helper modules, with importlib mode configured in
-`pyproject.toml`. Run the complete suite from the repository root using the command
-above.
-
-
-## Comparison runtime contract
-
-Both comparison services accept keyword-only `extra_seen=()`. IDs must be nonempty
-strings; they are normalized, deduplicated and frozen before running models. With
-`exclude_played=True`, these IDs join the training exclusions before selecting the
-final top K. With `exclude_played=False`, neither exclusion is applied. Runtime
-interactions do not retrain a model or establish a trained user profile.
-
-`UIServiceAdapter` defaults to the active session's `get_interaction_snapshot(user)`;
-applications can supply an explicit snapshot. `ComparisonResult.history_policy` is
-`train_plus_snapshot`, and `extra_seen` records the normalized snapshot actually
-used. API callers wanting train-only comparison pass an empty snapshot explicitly.
-The legacy model comparison adapter accepts `extra_seen`; a custom adapter must
-support it to compare with runtime history. Failure is reported per model rather
-than silently ignoring history.
-
-Unknown registry names return `ConfigurationError` entries in requested order.
-Shared invalid input and unknown users still reject the request. An empty result is
-successful when every eligible candidate has been excluded.
-
-The UI saves the result and its inputs in session state, including mode, model
-selection, user, K, filters and history snapshot. Ordinary reruns preserve successes
-and errors. Input/history changes or a failed new request discard the old result;
-mode changes also clear the saved comparison.
-
-## Benchmark provenance on the UI
-
-The UI reads `run_config.json` beside the selected summary and shows run/source,
-UTC timestamp, split, selected/evaluated/skipped users, cohort, history policy,
-candidate policy, K and aggregation. Checkpoint matching requires the actual SHA256
-of installed `weights.npz`, the SHA256 of `model_info.json`, and the data fingerprint.
-Checksums are cached by file signature; changed files are not silently accepted.
-Reports identify each row as matched, mismatched or unverified. Matching is evidence
-of byte/config consistency, not proof that the original data or evaluation is valid.
-
-New `save_results()` exports bind `summary.csv` to `run_config.json` through
-`artifacts.summary_sha256`. Existing reports are never rewritten to invent this
-proof. Reports without this digest or complete evaluation context remain visible as
-historical/unverified, but are not charted as verified current-model metrics. A
-current-model chart includes only matching checkpoint rows under a verified common
-cohort, split, candidate policy and user count. Demo services have no installed
-checkpoint identity and do not claim a historical report matches their demo models.
 
 ## Comparison deadlines
 

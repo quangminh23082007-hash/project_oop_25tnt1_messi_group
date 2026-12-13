@@ -8,9 +8,9 @@
 | --- | --- |
 | Data | [`src/data/`](src/data/) |
 | Model | [`src/models/`](src/models/), [hướng dẫn bàn giao](docs/MODEL_HANDOFF.md) |
-| Service | [`src/service/`](src/service/) |
+| Service | [`src/service/`](src/service/), [So sánh model và đọc báo cáo Phase 2](docs/SERVICE_COMPARISON.md) |
 | Evaluation | [`src/evaluation/`](src/evaluation/), [`benchmarks/`](benchmarks/), [giao thức benchmark](docs/evaluation.md) |
-| Hợp đồng | [`src/contracts/`](src/contracts/), [Contracts v1.1 cho model đã train](docs/Contracts_v1_1_Pretrained_2026-11-06.html) |
+| Hợp đồng | [`src/contracts/`](src/contracts/), [Contracts Extension v2.1](docs/CONTRACTS_EXTENSION.md), [Contracts v1.1 cho model đã train](docs/Contracts_v1_1_Pretrained_2026-11-06.html) |
 
 ## Môi trường
 
@@ -32,7 +32,7 @@ Cài nhóm phụ thuộc UI rồi khởi động Streamlit:
 .\.venv\Scripts\python.exe -m streamlit run src/ui/app.py
 ```
 
-Trong thanh bên, chọn **Demo**, **Benchmark Kaggle - BPR** hoặc **Benchmark Kaggle - TextBPR**.
+Trong thanh bên, chọn **Demo** hoặc một bundle **BPR**, **TextBPR**, **LightGCN** đã cài. Tab **So sánh model** hiển thị kết quả và lỗi riêng từng model. Tab **Đối chuẩn** đọc báo cáo cũ và báo cáo `evaluation_report/2.0` có manifest hợp lệ. Xem [cấu hình fallback, timeout và nguồn báo cáo](docs/SERVICE_COMPARISON.md).
 Chế độ BPR/TextBPR chỉ xuất hiện sau khi giao diện mở nhưng cần bundle tương ứng tại
 `artifacts/models/bpr/cpu` hoặc `artifacts/models/text_bpr/cpu`. Khi thiếu bundle,
 giao diện sẽ báo chính xác file cần cài. Có thể đặt chế độ mặc định trước khi chạy:
