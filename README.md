@@ -2,6 +2,12 @@
 
 Đồ án xây dựng hệ thống đề xuất game với các tầng Data, Model, Service và Evaluation. Mọi tầng dùng chung DTO, giao diện và ngoại lệ trong `src/contracts/`.
 
+Fresh full retraining: [processed-gamedata, minimum three positive TRAIN interactions, all models and two-GPU workflow](docs/MODEL_HANDOFF_FULL_RETRAIN.md). This creates new preparation files and CPU exports without requiring old model bundles.
+
+Local model extension: [review improvements and BPR/content hybrid](docs/REVIEW_HYBRID.md). The existing dataset and BPR weights are reused; new quality metrics require running the supplied Kaggle notebook on the original prepared artifacts.
+
+Local model extension: [LightGCN training and CPU serving](docs/LIGHTGCN.md) reuses the saved dataset split and trains a separate graph model without Qwen or review-text recovery.
+
 ## Mã nguồn và tài liệu
 
 | Phần | Vị trí |
@@ -23,6 +29,25 @@ py -3.10 -m venv .venv
 
 Trên Linux hoặc macOS, dùng trình thông dịch `.venv/bin/python` tương ứng. Để chạy Data với Parquet, cài thêm nhóm phụ thuộc `data` của [`pyproject.toml`](pyproject.toml). Cấu hình đóng gói bao gồm toàn bộ các tầng trong `src`. Các lệnh benchmark bên dưới chạy từ mã nguồn trong repo.
 
+## Dữ liệu (Kaggle)
+
+Do dung lượng lớn, bộ dữ liệu không được lưu trực tiếp trong repo mà được cung cấp qua Kaggle:
+
+- **Dataset gốc (`data/raw/`)**: [synnix/gamedataset](https://www.kaggle.com/datasets/synnix/gamedataset)
+- **Dataset sau khi xử lý (`data/processed/`)**: [synnix/processed-gamedata](https://www.kaggle.com/datasets/synnix/processed-gamedata)
+
+Sau khi tải về và đặt vào thư mục tương ứng, có thể chạy tầng Data bằng lệnh:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.data.data_layer --data-dir ./data/processed
+```
+
+Hoặc tái tạo lại dữ liệu đã xử lý từ nguồn gốc:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.data.data_layer --raw-dir ./data/raw --output-dir ./data/processed --rebuild
+```
+
 ## Chạy giao diện
 
 Cài nhóm phụ thuộc UI rồi khởi động Streamlit:
@@ -32,7 +57,7 @@ Cài nhóm phụ thuộc UI rồi khởi động Streamlit:
 .\.venv\Scripts\python.exe -m streamlit run src/ui/app.py
 ```
 
-Trong thanh bên, chọn **Demo** hoặc một bundle **BPR**, **TextBPR**, **LightGCN** đã cài. Tab **So sánh model** hiển thị kết quả và lỗi riêng từng model. Tab **Đối chuẩn** đọc báo cáo cũ và báo cáo `evaluation_report/2.0` có manifest hợp lệ. Xem [cấu hình fallback, timeout và nguồn báo cáo](docs/SERVICE_COMPARISON.md).
+Trong thanh bên, chọn **Demo**, **BPR**, **TextBPR**, **LightGCN**, **Hybrid BPR** hoặc **Best theo validation**. Hybrid/Best dùng bộ retrain riêng tại `artifacts/full_retrain_v1/models/`; ba checkpoint cũ trong `artifacts/models/` tiếp tục phục vụ tab **So sánh model**. Xem [cài artifact và nghiệm thu bản tích hợp PR #22](docs/PR22_INTEGRATION.md). Tab **So sánh model** hiển thị kết quả và lỗi riêng từng model. Tab **Đối chuẩn** đọc báo cáo cũ và báo cáo `evaluation_report/2.0` có manifest hợp lệ. Xem [cấu hình fallback, timeout và nguồn báo cáo](docs/SERVICE_COMPARISON.md).
 Chế độ BPR/TextBPR chỉ xuất hiện sau khi giao diện mở nhưng cần bundle tương ứng tại
 `artifacts/models/bpr/cpu` hoặc `artifacts/models/text_bpr/cpu`. Khi thiếu bundle,
 giao diện sẽ báo chính xác file cần cài. Có thể đặt chế độ mặc định trước khi chạy:
@@ -87,3 +112,9 @@ Chạy thử 100 người dùng của tập test.
 ```
 
 Kết quả benchmark đầy đủ được lưu riêng cùng cấu hình lần chạy để dùng cho báo cáo. Mã nguồn trên GitHub tham chiếu tới dữ liệu gốc và release model khi tái lập thực nghiệm.
+
+## Filtered retraining and BPR/TextBPR handoff
+
+The current full retrain recipe imports `synnix/processed-gamedata` with its supplied split labels, uses `min_user=3`, `min_item=2` and `coverage_policy=positive_core`, preserves the relative order of retained IDs in a new mapping, and exports separate verified CPU bundles and matching evaluation data. See [the current upload and handoff instructions](docs/MODEL_HANDOFF_FULL_RETRAIN.md). Old weights remain a separate experiment.
+
+The threshold counts positive TRAIN interactions and reduces memory demand; it is not a guarantee against GPU out-of-memory errors or exact reproduction of legacy metrics. Check full-data capacity with one epoch per model before a long run. Existing legacy release weights and their matching prepared dataset remain unchanged.

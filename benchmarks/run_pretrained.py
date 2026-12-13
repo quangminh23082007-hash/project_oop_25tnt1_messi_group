@@ -29,6 +29,11 @@ FIELDS = {
     "top_k", "exclude_played", "allow_cold_start_fallback",
     "extra_seen", "output_dir",
 }
+# Compatibility names retained for model-side callers. Registry-backed serving
+# and benchmarks include LightGCN; historical reference metrics remain limited
+# to the models actually present in the recorded report.
+MODEL_TYPES = {kind: PRETRAINED_MODEL_TYPES[kind] for kind in ("bpr", "text_bpr")}
+BENCHMARK_MODEL_TYPES = PRETRAINED_MODEL_TYPES
 
 
 def _path(value):

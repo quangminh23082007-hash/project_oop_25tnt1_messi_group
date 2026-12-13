@@ -33,6 +33,7 @@ class PretrainedComparisonMetadata:
     users: Any
     items: Any
     seen: Any
+    personalized_users: Any = None
 
 
 class _OwnedBundleMetadata(PretrainedComparisonMetadata):
@@ -48,6 +49,7 @@ class _CheckedMetadata:
     model_name: str
     fingerprint: str
     borrowed: bool
+    personalized_users: Optional[np.ndarray]
 
 
 class PretrainedComparisonModel(Protocol):
@@ -117,7 +119,10 @@ class VerifiedBundle:
         metadata = self.metadata
         self._require_unchanged(self.model, metadata)
         index = metadata.users.get(raw_user_id)
-        if index is None and not self.allow_fallback:
+        has_profile = index is not None and (
+            metadata.personalized_users is None or bool(metadata.personalized_users[index])
+        )
+        if not has_profile and not self.allow_fallback:
             raise UnknownUserError("No trained profile for this user.")
         excluded = set(extra_seen) if exclude_played else set()
         if exclude_played and index is not None:
@@ -151,9 +156,9 @@ class VerifiedBundle:
             if not isinstance(row, RecommendationResult) or row.game_id not in metadata.item_ids or row.game_id in excluded:
                 raise DataValidationError("Model returned an invalid or excluded game.")
             if row.is_fallback:
-                if not self.allow_fallback or row.model_name != "Popularity" or index is not None:
+                if not self.allow_fallback or row.model_name != "Popularity" or has_profile:
                     raise DataValidationError("Invalid format-3 popularity fallback.")
-            elif index is None or row.model_name != self.model_name:
+            elif not has_profile or row.model_name != self.model_name:
                 raise DataValidationError("Result model name does not match the executing model.")
             if genre_filter and not set(genre_filter).intersection(
                     genre.casefold() for genre in self.genres.get(row.game_id, ())):
@@ -202,6 +207,16 @@ class VerifiedBundle:
             user_digest.update(len(encoded).to_bytes(8, "little"))
             user_digest.update(encoded)
 
+        profiles = metadata.personalized_users
+        if profiles is not None:
+            if (not isinstance(profiles, np.ndarray) or profiles.dtype != np.bool_
+                    or profiles.shape != (len(users_map),)):
+                raise DataValidationError("Bundle personalized-user mask must be one boolean per mapped user.")
+            if borrowed and profiles.flags.writeable:
+                raise DataValidationError("Owned bundle personalized-user mask must be immutable.")
+            profiles = profiles.view() if borrowed else profiles.copy()
+            profiles.flags.writeable = False
+
         raw_items = metadata.items
         if isinstance(raw_items, (str, bytes)) or not isinstance(raw_items, Sequence):
             raise DataValidationError("Bundle item mapping is missing or malformed.")
@@ -248,6 +263,7 @@ class VerifiedBundle:
         )
         return descriptor, _CheckedMetadata(
             users_map, raw_items, frozenset(item_ids), seen, model_name, fingerprint.strip(), borrowed,
+            profiles,
         )
 
     @staticmethod
@@ -268,8 +284,16 @@ class VerifiedBundle:
             or isinstance(current.items, (str, bytes))
             or tuple(current.items) != checked.items
             or not VerifiedBundle._same_history(current.seen, checked.seen)
+            or not VerifiedBundle._same_profiles(current.personalized_users, checked.personalized_users)
         ):
             raise DataValidationError("Model comparison metadata changed after registration.")
+
+    @staticmethod
+    def _same_profiles(current: Any, verified: Optional[np.ndarray]) -> bool:
+        if verified is None:
+            return current is None
+        return (isinstance(current, np.ndarray) and current.dtype == np.bool_
+                and current.shape == verified.shape and np.array_equal(current, verified))
 
     @staticmethod
     def _same_history(current: Any, verified: np.ndarray) -> bool:
