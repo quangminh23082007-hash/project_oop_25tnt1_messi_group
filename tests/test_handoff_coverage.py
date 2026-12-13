@@ -1,5 +1,6 @@
 """Contract tests for supplied team splits, expanded coverage and CPU handoff."""
 import csv
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import zipfile
@@ -14,7 +15,10 @@ from src.models.full_data import prepare_full_dataset
 from src.models.full_retrain import load_config
 from src.models.handoff import export_handoff, verify_handoff
 from src.models.pretrained import PretrainedRecommender
-from tests.test_full_retrain import complete_fixture, tiny_config
+
+HAS_TORCH = find_spec("torch") is not None
+if HAS_TORCH:
+    from tests.test_full_retrain import complete_fixture, tiny_config
 
 
 def csv_write(path,rows,fields):
@@ -105,6 +109,7 @@ def test_all_users_random_anchors_do_not_drop_single_review_users(tmp_path):
     assert sum(s['all_reviews'] for s in data.report['splits'].values())==len(rows)
 
 
+@pytest.mark.skipif(not HAS_TORCH, reason="Full retraining tests require Torch")
 def test_full_supplied_recipe_handoff_and_fallback(supplied,tmp_path,tiny_config):
     tiny_config['data'].update(split_source='provided',coverage_policy='all_users',compress_reviews=True)
     run=tmp_path/'run'
