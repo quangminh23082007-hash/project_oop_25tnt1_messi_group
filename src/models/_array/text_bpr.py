@@ -6,9 +6,9 @@ import math
 import numpy as np
 
 if __package__:
-    from .matrix_factorization import BPRMatrixFactorization
+    from .matrix_factorization import BPRMatrixFactorization, _guard_fit_lifecycle
 else:
-    from matrix_factorization import BPRMatrixFactorization
+    from matrix_factorization import BPRMatrixFactorization, _guard_fit_lifecycle
 
 
 def text_bpr_loss_and_gradients(p, qi, qj, W, xi, xj, reg, text_reg):
@@ -42,6 +42,7 @@ class TextBPRMatrixFactorization(BPRMatrixFactorization):
     def config(self):
         return {**super().config(), "text_reg": self.text_reg}
 
+    @_guard_fit_lifecycle
     def fit(self, interactions, n_users, n_items, *, item_features,
             observed=None, validation_score=None, verbose=True):
         self._is_fitted = False

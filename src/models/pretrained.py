@@ -185,6 +185,16 @@ class PretrainedRecommender:
             raise UnknownUserError("Source user is absent from the trained mapping")
         return [self.get_game_details(self._items[i]) for i in self._history(user)]
 
+    def has_personalized_profile(self, raw_user_id):
+        """Whether the validated bundle can personalize for this source ID.
+
+        Mapping membership alone is insufficient for coverage bundles: their
+        saved profile mask marks users without positive TRAIN history as cold.
+        Legacy bundles without a mask retain their existing mapped-user policy.
+        This query does not depend on whether popularity fallback is enabled.
+        """
+        return self._has_profile(self._users.get(self._raw_id(raw_user_id)))
+
     def _has_profile(self, user):
         mask = getattr(self._model, "personalized_users", None)
         return user is not None and (mask is None or bool(mask[user]))

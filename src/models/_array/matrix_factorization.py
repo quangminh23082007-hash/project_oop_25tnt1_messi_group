@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from functools import wraps
 from numbers import Integral
 from typing import Callable
 
@@ -13,6 +14,29 @@ if __package__:
 else:
     from base import BaseRecommender
     from _utils import pair_sets, positive_int, validate_pairs
+
+
+def _guard_fit_lifecycle(fit):
+    """Do not expose partial training weights after a failed or interrupted fit.
+
+    Epoch validation must be able to score the current weights, so the training
+    loop temporarily marks the model fitted. Any exception escaping the whole
+    fit invalidates that state, including a previously successful refit. The
+    wrapped signature, optimizer, random draws and successful weights stay the
+    same. Invalid non-model arguments retain the wrapped function's type error.
+    """
+    @wraps(fit)
+    def guarded(model, *args, **kwargs):
+        if not isinstance(model, BPRMatrixFactorization):
+            return fit(model, *args, **kwargs)
+        model._is_fitted = False
+        try:
+            return fit(model, *args, **kwargs)
+        except BaseException:
+            model._is_fitted = False
+            model._invalidate_scores()
+            raise
+    return guarded
 
 
 def bpr_loss_and_gradients(p, qi, qj, reg: float):
@@ -66,6 +90,7 @@ class BPRMatrixFactorization(BaseRecommender):
     def _invalidate_scores(self):
         """Hook for models with cached projected item factors."""
 
+    @_guard_fit_lifecycle
     def fit(self, interactions, n_users, n_items, *, observed=None,
             validation_score: Callable | None = None, verbose=True):
         self._is_fitted = False

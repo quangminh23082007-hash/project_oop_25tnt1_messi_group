@@ -14,6 +14,7 @@ from .models import (
     BPRMatrixFactorization, TextBPRMatrixFactorization,
     pair_sets, positive_int, validate_pairs,
 )
+from .matrix_factorization import _guard_fit_lifecycle
 
 
 def pairwise_loss(p, qi, qj, reg, *, W=None, xi=None, xj=None, text_reg=0.0):
@@ -88,6 +89,7 @@ class NegativeSampler:
         return result
 
 
+@_guard_fit_lifecycle
 def fit_torch(model, interactions, n_users, n_items, *, observed=None,
               item_features=None, device="cuda", batch_size=1024,
               validation_score=None, verbose=True):

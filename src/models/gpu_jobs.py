@@ -7,6 +7,7 @@ encoding can use both GPUs in a separate stage before this queue starts.
 from __future__ import annotations
 
 import copy
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
@@ -146,11 +147,41 @@ def run_gpu_jobs(jobs, gpu_tokens=('0', '1'), *, poll_interval=.5,
                 print(f'[{label}] {line}', flush=True)
 
     def close_entry(entry):
-        try:
+        # Every close must be attempted even when the tail or another close
+        # fails (in particular, do not leave the writer locked on Windows).
+        with ExitStack() as closing:
+            closing.callback(entry['writer'].close)
+            closing.callback(entry['reader'].close)
             tail(entry)
-        finally:
-            entry['reader'].close()
-            entry['writer'].close()
+
+    def stop_child(process):
+        """Stop and reap one owned child, retaining cleanup failures as evidence."""
+        errors = []
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError as error:
+                errors.append(f'terminate: {error}')
+        try:
+            code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError as error:
+                errors.append(f'kill: {error}')
+            try:
+                code = process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                errors.append(f'wait: {error}')
+                code = process.poll()
+        except OSError as error:
+            errors.append(f'wait: {error}')
+            code = process.poll()
+        if code is None:
+            errors.append(f'Could not confirm owned child {process.pid} stopped')
+        # A racing exit can make terminate/kill fail even though wait succeeds.
+        # Retain those diagnostics rather than silently discarding them.
+        return code, '; '.join(errors) or None
 
     def cancel_owned(reason):
         # These handles are exclusively processes created by this function.
@@ -163,16 +194,7 @@ def run_gpu_jobs(jobs, gpu_tokens=('0', '1'), *, poll_interval=.5,
                     pass  # Reap an already-exiting child, or escalate below.
         for entry in running.values():
             process = entry['process']
-            cleanup_error = None
-            try:
-                try:
-                    code = process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    code = process.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                code = process.poll()
-                cleanup_error = f'Could not confirm owned child {process.pid} stopped: {error}'
+            code, cleanup_error = stop_child(process)
             finish(entry['index'], 'cancelled', code, reason)
             try:
                 close_entry(entry)
@@ -224,17 +246,24 @@ def run_gpu_jobs(jobs, gpu_tokens=('0', '1'), *, poll_interval=.5,
                         PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
                     process = subprocess.Popen(list(job.command), stdout=writer,
                                                stderr=subprocess.STDOUT, env=environment)
+                    # Popen has duplicated stdout for the child. The parent
+                    # never writes to it, so do not retain its extra file handle.
+                    writer.close()
                     reader = job.log_file.open('rb')
                 except BaseException as error:
-                    if process is not None and process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill(); process.wait(timeout=5)
-                    if reader is not None: reader.close()
-                    if writer is not None: writer.close()
+                    cleanup_errors = []
+                    if process is not None:
+                        _, cleanup_error = stop_child(process)
+                        if cleanup_error:
+                            cleanup_errors.append(cleanup_error)
+                    for stream in (reader, writer):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except (OSError, ValueError) as close_error:
+                                cleanup_errors.append(f'Log cleanup failed: {close_error}')
                     finish(index, 'failed', error=str(error))
+                    row['cleanup_error'] = '; '.join(cleanup_errors) or None
                     raise
                 row.update(status='running', pid=process.pid)
                 running[token] = dict(index=index, process=process, writer=writer, reader=reader)

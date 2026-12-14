@@ -25,10 +25,30 @@ sys.exit(int(sys.argv[2]))
 """
 
 
+def cleanup_test_directory(directory, *, timeout=.5):
+    """Allow only transient Windows sharing violations after child/stream checks.
+
+    A reaped TerminateProcess child can briefly leave its log awaiting Windows
+    handle cleanup. Instrumented stress runs reproduced this with every owned
+    process stopped and every Python log stream closed. Retry only WinError 32,
+    with a deadline; persistent locks and unrelated cleanup errors still fail.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            directory.cleanup()
+            return
+        except PermissionError as error:
+            if (os.name != 'nt' or getattr(error, 'winerror', None) != 32
+                    or time.monotonic() >= deadline):
+                raise
+            time.sleep(.01)
+
+
 class GPUJobTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix='gpu_job_tests_')
-        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(cleanup_test_directory, self.tmp)
         self.root=Path(self.tmp.name)
 
     def job(self,name,duration=.1,code=0):
@@ -84,6 +104,83 @@ class GPUJobTests(unittest.TestCase):
         self.assertTrue(all(p.poll() is not None for p in children))
         self.assertTrue(Path(jobs[0].log_file).is_file());self.assertTrue(Path(jobs[1].log_file).is_file())
         self.assertFalse(Path(jobs[2].log_file).exists())
+        self.assertTrue(all(s['cleanup_error'] is None for s in statuses))
+
+    def test_parent_log_streams_are_closed_after_failure_and_writer_released_at_launch(self):
+        real_open=Path.open;streams=[];running_writers=[]
+        def capture(path,*args,**kwargs):
+            stream=real_open(path,*args,**kwargs)
+            if path.parent == self.root:streams.append((args[0],stream))
+            return stream
+        def snapshot(statuses):
+            if any(s['status']=='running' for s in statuses):
+                running_writers.extend(stream.closed for mode,stream in streams if mode=='xb')
+        with patch.object(Path,'open',capture):
+            with self.assertRaises(GPUJobError):
+                self.run_jobs([self.job('fails',.1,3),self.job('peer',3)],on_status=snapshot)
+        self.assertTrue(running_writers)
+        self.assertTrue(all(running_writers))
+        self.assertTrue(streams)
+        self.assertTrue(all(stream.closed for _,stream in streams))
+
+    def test_launch_reader_failure_still_reaps_child_and_closes_writer(self):
+        real_open=Path.open;real_popen=subprocess.Popen;writers=[];children=[]
+        def open_log(path,mode,*args,**kwargs):
+            if path.parent==self.root and mode=='rb':raise OSError('reader failed')
+            stream=real_open(path,mode,*args,**kwargs)
+            if path.parent==self.root and mode=='xb':writers.append(stream)
+            return stream
+        def capture(*args,**kwargs):
+            child=real_popen(*args,**kwargs);children.append(child);return child
+        with patch.object(Path,'open',open_log), \
+             patch('src.models.gpu_jobs.subprocess.Popen',side_effect=capture):
+            with self.assertRaisesRegex(GPUJobError,'reader failed') as caught:
+                self.run_jobs([self.job('unreadable',3)])
+        self.assertTrue(children)
+        self.assertTrue(all(child.poll() is not None for child in children))
+        self.assertTrue(all(writer.closed for writer in writers))
+        self.assertEqual(caught.exception.statuses[0]['status'],'failed')
+        self.assertIsNone(caught.exception.statuses[0]['cleanup_error'])
+
+    def test_windows_cleanup_retries_only_transient_sharing_violation_and_has_deadline(self):
+        error=PermissionError('file is still shared');error.winerror=32
+        directory=unittest.mock.Mock()
+        directory.cleanup.side_effect=[error,None]
+        with patch('tests.test_gpu_jobs.os.name','nt'), \
+             patch('tests.test_gpu_jobs.time.sleep') as sleep:
+            cleanup_test_directory(directory)
+        self.assertEqual(directory.cleanup.call_count,2);sleep.assert_called_once_with(.01)
+        directory.reset_mock();directory.cleanup.side_effect=error
+        with patch('tests.test_gpu_jobs.os.name','nt'), \
+             patch('tests.test_gpu_jobs.time.monotonic',side_effect=[0,.01,.03]), \
+             patch('tests.test_gpu_jobs.time.sleep'),self.assertRaises(PermissionError):
+            cleanup_test_directory(directory,timeout=.02)
+        self.assertEqual(directory.cleanup.call_count,2)
+        error.winerror=5;directory.reset_mock()
+        with patch('tests.test_gpu_jobs.os.name','nt'), \
+             patch('tests.test_gpu_jobs.time.sleep') as sleep,self.assertRaises(PermissionError):
+            cleanup_test_directory(directory)
+        self.assertEqual(directory.cleanup.call_count,1);sleep.assert_not_called()
+
+    def test_launch_cleanup_terminate_error_does_not_skip_wait_or_stream_closure(self):
+        real_open=Path.open;real_popen=subprocess.Popen;writers=[];children=[]
+        def open_log(path,mode,*args,**kwargs):
+            if path.parent==self.root and mode=='rb':raise OSError('reader failed')
+            stream=real_open(path,mode,*args,**kwargs)
+            if path.parent==self.root and mode=='xb':writers.append(stream)
+            return stream
+        def capture(*args,**kwargs):
+            child=real_popen(*args,**kwargs)
+            child.terminate=unittest.mock.Mock(side_effect=OSError('termination refused'))
+            children.append(child)
+            return child
+        with patch.object(Path,'open',open_log), \
+             patch('src.models.gpu_jobs.subprocess.Popen',side_effect=capture):
+            with self.assertRaisesRegex(GPUJobError,'reader failed') as caught:
+                self.run_jobs([self.job('cleanup_error',.03)])
+        self.assertTrue(all(child.poll() is not None for child in children))
+        self.assertTrue(all(writer.closed for writer in writers))
+        self.assertIn('termination refused',caught.exception.statuses[0]['cleanup_error'])
 
     def test_launch_failure_stops_previously_started_owned_child(self):
         jobs=[self.job('peer',3),Job('missing',['nonexistent_gpu_training_command_2749'],self.root/'missing.log')]

@@ -9,6 +9,11 @@ from src.contracts.dto import ItemFeatures, ReviewRecord
 from src.contracts.exceptions import ConfigurationError, DataValidationError, EmptyDatasetError
 from ._adapter import training_pairs
 from .review_selection import ReviewCandidate, select_reviews
+from .feature_bundles import (
+    build_selected_item_features, validate_item_feature_bundle,
+    save_item_feature_bundle, load_item_feature_bundle,
+    validate_feature_encoder_spec, load_frozen_feature_encoder,
+)
 
 
 def build_item_features(train_dataset, encode_batch, *, encoder_name, encoder_revision,
