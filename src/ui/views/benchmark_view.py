@@ -9,6 +9,7 @@ from src.contracts.exceptions import DataValidationError
 from src.service.benchmark_audit import audit_report, audit_view
 from src.service.benchmark_reader import BenchmarkReportReader, SCHEMA
 from src.ui.components.error_handler import handle_ui_error
+from src.ui.components.fallback_control import render_fallback_control
 from src.ui.components.game_card import render_recommendation_card
 from src.ui.components.metric_table import render_metric_table
 from src.ui.data import user_id_options
@@ -132,11 +133,9 @@ def render_benchmark_view(service: UIRecommendationService) -> None:
         st.markdown(f"**Mô hình hiện tại:** `{service.model_name}`")
         st.markdown(f"**Trạng thái:** `{'SẴN SÀNG' if service.is_ready else 'CHƯA SẴN SÀNG'}`")
     with col_toggle:
-        current = service.allow_cold_start_fallback
-        enabled = st.toggle("Bật fallback cold-start", value=current, key="benchmark_fallback")
-        if enabled != current:
-            service.allow_cold_start_fallback = enabled
-            st.rerun()
+        render_fallback_control(
+            st.toggle, "Bật fallback cold-start", service=service, key="benchmark_fallback"
+        )
 
     st.divider()
     st.markdown('<div class="section-label">So sánh định tính trên một user</div>', unsafe_allow_html=True)
