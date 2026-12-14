@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import importlib
 import os
-from typing import Optional
 import numpy as np
 import streamlit as st
 
 from src.contracts.dto import GameItem, Interaction
+from src.contracts.exceptions import ConfigurationError
 from src.contracts.interfaces import BaseRecommender
-from src.service.pretrained import PretrainedDatasetProxy, PretrainedServiceFacade
+from src.pretrained_catalog import PRETRAINED_MODELS
+from src.service.pretrained import PretrainedDatasetProxy
 from src.service.recommendation_service import RecommendationService
+from src.ui.service_adapter import UIServiceAdapter
+from src.ui.service_protocol import UIRecommendationService
 
 
 class DemoMapper:
@@ -135,112 +137,48 @@ def create_demo_service() -> RecommendationService:
         fallback_model=fallback_model,
         allow_cold_start_fallback=True,
         train_dataset=dataset,
+        model_registry={model.name: model, fallback_model.name: fallback_model},
     )
     return svc
 
 
-@st.cache_resource(show_spinner="Đang khởi tạo hệ thống đề xuất...")
-def get_service() -> RecommendationService:
-    """Return the configured service, with the demo only as a local fallback.
-
-    Set ``RECSYS_SERVICE_FACTORY=package.module:function`` to connect the real
-    Data, Model and Evaluation layers without changing the UI.
-    """
-    factory_path = os.getenv("RECSYS_SERVICE_FACTORY", "").strip()
-    if not factory_path:
-        for candidate in (
-            "src.integration:create_service",
-            "src.app_factory:create_service",
-            "src.data.integration:create_service",
-        ):
-            try:
-                module_name, function_name = candidate.rsplit(":", 1)
-                getattr(importlib.import_module(module_name), function_name)
-                factory_path = candidate
-                break
-            except (ImportError, AttributeError):
-                continue
-    if factory_path:
-        try:
-            module_name, function_name = factory_path.rsplit(":", 1)
-            factory = getattr(importlib.import_module(module_name), function_name)
-            service = factory()
-            if not isinstance(service, RecommendationService):
-                raise TypeError("Configured factory must return RecommendationService.")
-            return service
-        except (ImportError, AttributeError, TypeError, ValueError) as exc:
-            raise RuntimeError(
-                f"Cannot load RECSYS_SERVICE_FACTORY={factory_path!r}: {exc}"
-            ) from exc
-
-    return create_demo_service()
+# Hybrid and Best have their own manifest-based loaders; the legacy registry
+# remains the source of the independently comparable pretrained checkpoints.
+SERVICE_MODES = ("demo", *PRETRAINED_MODELS, "hybrid", "best")
 
 
-def get_sample_user_ids(service: RecommendationService, max_samples: int = 10) -> list[str]:
-    try:
-        dataset = service.dataset
-        user_mapper = getattr(dataset, "user_mapper", None)
-        if user_mapper is not None and getattr(user_mapper, "size", 0) > 0:
-            limit = min(max_samples, user_mapper.size)
-            samples = [str(user_mapper.to_raw(i)) for i in range(limit)]
-            if samples:
-                return samples
-    except Exception:
-        pass
-    return ["steam_user_101", "steam_user_102", "steam_user_103", "steam_user_104", "steam_user_cold"]
+def default_service_mode() -> str:
+    configured = os.getenv("RECSYS_MODE", "demo").strip().lower()
+    if configured not in SERVICE_MODES:
+        raise ConfigurationError(
+            f"Invalid RECSYS_MODE={configured!r}. Choose one of: {', '.join(SERVICE_MODES)}."
+        )
+    return configured
 
 
-def get_available_genres(service: RecommendationService) -> list[str]:
-    genres_set: set[str] = set()
-    try:
-        dataset = service.dataset
-        catalog = getattr(dataset, "_catalog", None) or getattr(dataset, "catalog", None)
-        if isinstance(catalog, dict):
-            for item in catalog.values():
-                if hasattr(item, "genres") and item.genres:
-                    for g in item.genres:
-                        if isinstance(g, str) and g.strip():
-                            genres_set.add(g.strip())
-    except Exception:
-        pass
+def get_service(mode: str = "demo") -> UIRecommendationService:
+    """Keep one adapter per browser session; check bundle stability on every rerun."""
+    from src.integration import assert_bundle_inventory_unchanged
 
-    if not genres_set:
-        genres_set = {"Action", "RPG", "Open World", "Strategy", "Metroidvania", "Indie", "Sandbox", "Adventure", "Simulation"}
-
-    return ["Tất cả"] + sorted(genres_set)
+    assert_bundle_inventory_unchanged()
+    normalized = str(mode).strip().lower()
+    services = st.session_state.setdefault("_session_services", {})
+    if normalized not in services:
+        services[normalized] = _create_ui_service(normalized)
+    return services[normalized]
 
 
-def get_sample_games(service: RecommendationService, max_samples: int = 15) -> list[tuple[str, str]]:
-    games: list[tuple[str, str]] = []
-    try:
-        dataset = service.dataset
-        catalog = getattr(dataset, "_catalog", None) or getattr(dataset, "catalog", None)
-        if isinstance(catalog, dict):
-            for raw_id, item in catalog.items():
-                title = getattr(item, "title", raw_id)
-                games.append((str(raw_id), str(title)))
-                if len(games) >= max_samples:
-                    break
-        elif hasattr(dataset, "item_mapper"):
-            item_mapper = dataset.item_mapper
-            limit = min(max_samples, getattr(item_mapper, "size", 0))
-            for i in range(limit):
-                raw_id = str(item_mapper.to_raw(i))
-                try:
-                    game = service.get_game_details(raw_id)
-                    games.append((raw_id, game.title))
-                except Exception:
-                    games.append((raw_id, f"Game {raw_id}"))
-    except Exception:
-        pass
+def _create_ui_service(mode: str) -> UIRecommendationService:
+    """Return the UI service for the selected demo or pretrained mode."""
+    normalized = str(mode).strip().lower()
+    if normalized == "demo":
+        return UIServiceAdapter(
+            create_demo_service(),
+            mode="demo",
+            supports_catalog_filters=True,
+        )
+    if normalized in SERVICE_MODES:
+        from src.integration import create_real_service
 
-    if not games:
-        games = [
-            ("570", "Dota 2"),
-            ("730", "Counter-Strike 2"),
-            ("1091500", "Cyberpunk 2077"),
-            ("292030", "The Witcher 3: Wild Hunt"),
-            ("367520", "Hollow Knight"),
-            ("105600", "Terraria"),
-        ]
-    return games
+        return create_real_service(normalized)
+    raise ValueError(f"Unknown service mode: {mode!r}")

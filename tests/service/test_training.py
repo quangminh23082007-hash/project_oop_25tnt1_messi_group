@@ -7,7 +7,7 @@ from src.contracts.exceptions import (
     InvalidParameterError,
 )
 from src.service.recommendation_service import RecommendationService
-from tests.service.conftest import (
+from tests.service.helpers import (
     BrokenModel,
     StubDataset,
     StubModel,

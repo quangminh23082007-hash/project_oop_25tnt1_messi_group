@@ -1,3 +1,5 @@
+> For the new processed-gamedata retraining and separate BPR/TextBPR handoff, use [MODEL_HANDOFF_FULL_RETRAIN.md](MODEL_HANDOFF_FULL_RETRAIN.md). The earlier deployment contract is retained below.
+
 # Models branch handoff — retained v1 training API
 
 **Current delivery uses [Contracts v1.1](Contracts_v1_1_Pretrained_2026-11-06.html).**

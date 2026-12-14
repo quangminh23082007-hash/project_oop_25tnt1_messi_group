@@ -1,0 +1,85 @@
+{
+  "format_version": 1,
+  "data": {
+    "seed": 42,
+    "train_fraction": 0.7,
+    "validation_fraction": 0.15,
+    "min_user": 3,
+    "min_item": 2,
+    "user_fraction": 1.0,
+    "allow_unverified_users": true,
+    "verified_user_ids": false,
+    "coverage_policy": "positive_core",
+    "currency": "USD",
+    "price_observed_at": null,
+    "zero_price_is_free": true,
+    "split_source": "provided",
+    "compress_reviews": true
+  },
+  "hardware": {
+    "gpus": 2,
+    "threads_per_job": 1
+  },
+  "encoder": {
+    "model": "Qwen/Qwen3-Embedding-4B",
+    "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
+    "max_tokens": 256,
+    "batch_size": 2,
+    "chunk_size": 64,
+    "worker_timeout": 600,
+    "embedding_dimension": null
+  },
+  "review_features": {
+    "max_reviews_per_item": 16,
+    "selection": "balanced",
+    "aggregation": "mean",
+    "clean_reviews": true
+  },
+  "models": {
+    "bpr": {
+      "factors": 32,
+      "learning_rate": 0.001,
+      "reg": 0.01,
+      "epochs": 30,
+      "patience": 5,
+      "batch_size": 8192
+    },
+    "text_bpr": {
+      "factors": 32,
+      "learning_rate": 0.001,
+      "reg": 0.01,
+      "text_reg": 0.001,
+      "epochs": 30,
+      "patience": 5,
+      "batch_size": 8192
+    },
+    "lightgcn": {
+      "factors": 32,
+      "layers": 2,
+      "learning_rate": 0.01,
+      "reg": 0.0001,
+      "epochs": 100,
+      "patience": 10,
+      "graph_updates_per_epoch": 4,
+      "batch_size": 32768
+    }
+  },
+  "content": {
+    "metadata_dimension": 1024,
+    "review_weight": 0.75
+  },
+  "evaluation": {
+    "k": 10,
+    "validation_max_users": 2000,
+    "hybrid_weights": [
+      0,
+      0.1,
+      0.25,
+      0.5,
+      0.75,
+      1
+    ],
+    "run_final_test": false,
+    "test_max_users": 10000
+  }
+}

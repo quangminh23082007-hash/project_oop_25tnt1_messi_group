@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from importlib import import_module
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -31,6 +31,7 @@ from src.contracts.interfaces import (
 )
 from src.service.filters import FilterCriteria, game_passes_filters, parse_filter_criteria
 from src.service.formatters import format_recommendations_table
+from src.service.model_comparison import ComparisonService, LegacyComparisonMixin, load_slot
 from src.service.mappers import to_recommendation_result
 from src.service.validators import (
     model_matches_dataset,
@@ -42,7 +43,40 @@ from src.service.validators import (
 )
 
 
-class RecommendationService:
+class _RegisteredProvider:
+    """Adapt an already fitted registry model using the owning service's train snapshot."""
+    supports_catalog_filters = True
+    is_ready = True
+
+    def __init__(self, service, dataset, model):
+        if dataset is None or not model.is_fitted:
+            raise ModelNotFittedError("Registered model is not fitted.")
+        if not model_matches_dataset(model, dataset):
+            raise DataValidationError("Registered model does not match the service train dataset.")
+        self.service = service
+        self.model = model
+        self.model_name = model.name
+        # Within this registry all slots use exactly the same dataset and catalog object.
+        self.provenance = {
+            "source_namespace": "service_registry",
+            "mapping_fingerprint": dataset.mapping_fingerprint,
+            "train_fingerprint": dataset.fingerprint,
+            "history_fingerprint": dataset.fingerprint,
+            "candidate_policy": "mapped_catalog_minus_requested_history",
+            "catalog_fingerprint": "shared_registry_catalog",
+            "execution_revision": service._comparison_revision,
+        }
+
+    def recommend_games(self, raw_user_id, top_k=10, exclude_played=True, genre_filter=None,
+                        max_price=None, *, extra_seen=()):
+        return self.service._recommend_games_for_model(
+            self.model, self.model_name, raw_user_id, top_k, exclude_played,
+            parse_filter_criteria(genre_filter, max_price), shared_candidate_policy=True,
+            extra_seen=frozenset(extra_seen) if exclude_played else frozenset(),
+        )
+
+
+class RecommendationService(LegacyComparisonMixin):
     """Facade coordinating model inference, data access, filtering, and evaluation."""
 
     def __init__(
@@ -52,6 +86,8 @@ class RecommendationService:
         allow_cold_start_fallback: bool = False,
         fallback_model: Optional[BaseRecommender] = None,
         train_dataset: Optional[Any] = None,
+        *,
+        model_registry: Optional[Mapping[str, BaseRecommender]] = None,
     ) -> None:
         if not isinstance(model, BaseRecommender):
             raise InvalidParameterError("model must be an instance of BaseRecommender.")
@@ -63,6 +99,13 @@ class RecommendationService:
             validate_fallback_model(fallback_model)
 
         self._model = model
+        self._comparison_revision = 0
+        self._model_registry: dict[str, BaseRecommender] = {}
+        if model_registry is not None:
+            if not isinstance(model_registry, Mapping):
+                raise InvalidParameterError("model_registry must map model names to BaseRecommender instances.")
+            for name, registered_model in model_registry.items():
+                self.register_model(name, registered_model)
         self._evaluator = evaluator
         self._allow_cold_start_fallback = allow_cold_start_fallback
         self._fallback_model: Optional[BaseRecommender] = fallback_model
@@ -102,6 +145,23 @@ class RecommendationService:
         return self._model.name
 
     @property
+    def available_models(self) -> tuple[str, ...]:
+        """Registered names, including models whose readiness may later fail."""
+        return tuple(self._model_registry)
+
+    def register_model(self, name: str, model: BaseRecommender, *, replace: bool = False) -> None:
+        """Register without training; validate dataset compatibility at comparison time."""
+        name = validate_id(name, "model name")
+        if not isinstance(model, BaseRecommender):
+            raise InvalidParameterError("registered model must be a BaseRecommender.")
+        if not isinstance(replace, bool):
+            raise InvalidParameterError("replace must be a boolean.")
+        if not replace and name in self._model_registry and self._model_registry[name] is not model:
+            raise InvalidParameterError(f"Model name '{name}' is already registered.")
+        self._model_registry[name] = model
+        self._comparison_revision += 1
+
+    @property
     def fallback_model(self) -> Optional[BaseRecommender]:
         return self._fallback_model
 
@@ -115,6 +175,7 @@ class RecommendationService:
         else:
             self._fallback_dataset = None
         self._fallback_model = fallback
+        self._comparison_revision += 1
 
     @property
     def dataset(self) -> Any:
@@ -176,16 +237,8 @@ class RecommendationService:
 
     @staticmethod
     def _invalidate_model(model: BaseRecommender) -> None:
-        """Ensure a failed fit cannot leave a model looking usable."""
-        for attr, value in (
-            ("_is_fitted", False),
-            ("_num_users", 0),
-            ("_num_items", 0),
-            ("_mapping_fingerprint", None),
-            ("_train_fingerprint", None),
-        ):
-            if hasattr(model, attr):
-                setattr(model, attr, value)
+        from src.service.backend_access import invalidate_fitted_model
+        invalidate_fitted_model(model)
 
     def _user_idx(self, raw_user_id: str) -> int:
         mapper = self._train_dataset.user_mapper
@@ -276,6 +329,7 @@ class RecommendationService:
         # Any new training attempt invalidates the previous service snapshot.
         # This prevents a failed retrain from leaving the old model/dataset
         # pair looking ready after the caller explicitly requested a change.
+        self._comparison_revision += 1
         self._train_dataset = None
         self._fallback_dataset = None
 
@@ -347,6 +401,26 @@ class RecommendationService:
                 fit_kwargs["verbose"] = True
             self._fit_model(new_model, self._train_dataset, fit_kwargs, "Replacement model")
         self._model = new_model
+        self._comparison_revision += 1
+
+    def _comparison(self):
+        if self._train_dataset is None:
+            raise ModelNotFittedError("Service must have a train dataset before comparing models.")
+        return ComparisonService([
+            load_slot(key, key, key, self._allow_cold_start_fallback,
+                      lambda: _RegisteredProvider(self, self._train_dataset, model))
+            for key, model in self._model_registry.items()
+        ])
+
+    def list_models(self):
+        return self._comparison().list_models() if self._model_registry else ()
+
+    def recommend_models(self, raw_user_id, *, model_keys=None, top_k=10, exclude_played=True,
+                         genre_filter=None, max_price=None, extra_seen=()):
+        return self._comparison().recommend_models(
+            raw_user_id, model_keys=model_keys, top_k=top_k, exclude_played=exclude_played,
+            genre_filter=genre_filter, max_price=max_price, extra_seen=extra_seen,
+        )
 
     def recommend_games(
         self,
@@ -362,7 +436,23 @@ class RecommendationService:
             raise InvalidParameterError("exclude_played must be a boolean.")
         criteria = parse_filter_criteria(genre_filter, max_price)
         self._ensure_ready()
+        return self._recommend_games_for_model(
+            self._model, self.model_name, raw_user_id, top_k, exclude_played, criteria
+        )
 
+    def _recommend_games_for_model(
+        self,
+        model: BaseRecommender,
+        model_name: str,
+        raw_user_id: str,
+        top_k: int,
+        exclude_played: bool,
+        criteria: FilterCriteria,
+        *,
+        shared_candidate_policy: bool = False,
+        extra_seen: frozenset[str] = frozenset(),
+    ) -> List[RecommendationResult]:
+        """Apply the same candidate, fallback, and catalog policy to any fitted model."""
         is_fallback = False
         mapped_user_idx: Optional[int] = None
 
@@ -392,11 +482,15 @@ class RecommendationService:
         else:
             assert mapped_user_idx is not None
             # Over-fetch when filters are active to satisfy top_k
-            if criteria.genres is not None or criteria.max_price is not None:
+            if criteria.genres is not None or criteria.max_price is not None or extra_seen:
                 request_k = max(top_k, self._train_dataset.num_items)
             else:
                 request_k = top_k
-            scored_items = self._model.recommend(
+            recommend = (
+                BaseRecommender.recommend.__get__(model, BaseRecommender)
+                if shared_candidate_policy else model.recommend
+            )
+            scored_items = recommend(
                 mapped_user_idx,
                 self._train_dataset,
                 top_k=request_k,
@@ -406,6 +500,8 @@ class RecommendationService:
         results: List[RecommendationResult] = []
         for scored in scored_items:
             raw_game_id = self._raw_item_id(scored.item_idx)
+            if raw_game_id in extra_seen:
+                continue
             game = self._try_get_catalog_game(raw_game_id)
             if game is None:
                 continue
@@ -415,7 +511,7 @@ class RecommendationService:
             active_model_name = (
                 self._fallback_model.name
                 if is_fallback and self._fallback_model is not None and getattr(self._fallback_model, "name", None)
-                else self.model_name
+                else model_name
             )
             results.append(to_recommendation_result(
                 scored, game, len(results) + 1, active_model_name, is_fallback
@@ -429,7 +525,11 @@ class RecommendationService:
             and request_k < self._train_dataset.num_items
             and len(scored_items) == request_k
         ):
-            all_scored = self._model.recommend(
+            recommend = (
+                BaseRecommender.recommend.__get__(model, BaseRecommender)
+                if shared_candidate_policy else model.recommend
+            )
+            all_scored = recommend(
                 mapped_user_idx,
                 self._train_dataset,
                 top_k=self._train_dataset.num_items,
@@ -446,13 +546,19 @@ class RecommendationService:
                 if not game_passes_filters(game, criteria):
                     continue
                 results.append(to_recommendation_result(
-                    scored, game, len(results) + 1, self.model_name, is_fallback=False
+                    scored, game, len(results) + 1, model_name, is_fallback=False
                 ))
                 seen_result_ids.add(raw_game_id)
                 if len(results) == top_k:
                     break
 
         return results
+
+    def get_user_feedback(self, raw_user_id: str) -> dict[str, bool]:
+        self._ensure_ready()
+        user = self._user_idx(validate_id(raw_user_id, "raw_user_id"))
+        positive = self._positive_items(user)
+        return {self._raw_item_id(item): item in positive for item in self._seen_items(user)}
 
     def get_user_played_games(self, raw_user_id: str) -> List[GameItem]:
         self._ensure_ready()

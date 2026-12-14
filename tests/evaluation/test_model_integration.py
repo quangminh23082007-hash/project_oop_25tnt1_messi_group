@@ -9,7 +9,7 @@ from time import perf_counter
 
 import numpy as np
 
-from conftest import make_splits
+from tests.evaluation.helpers import make_splits
 from src.contracts.dto import EvaluationResult, ModelConfig
 from src.evaluation import EvaluationProtocol, Evaluator
 from src.evaluation.result import save_results

@@ -9,7 +9,7 @@ import numpy as np
 
 from benchmarks.cornac_adapter import CornacMostPopAdapter
 from benchmarks.legacy_adapter import LegacyPrepared
-from conftest import make_legacy_fixture, make_splits
+from tests.evaluation.helpers import make_legacy_fixture, make_splits
 from src.contracts.exceptions import (
     ConfigurationError,
     DataValidationError,

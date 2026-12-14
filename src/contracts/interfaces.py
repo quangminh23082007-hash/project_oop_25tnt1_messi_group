@@ -1,9 +1,16 @@
-"""Public boundaries from Contracts v1; no dependency on a Data implementation."""
+"""Public v1 boundaries with additive v2.1 interfaces; no Data implementation dependency."""
 from abc import ABC, abstractmethod
 from numbers import Integral
-from typing import Iterable, Optional, Sequence, Set, Protocol
+from typing import Any, Iterable, Mapping, Optional, Sequence, Set, Protocol
 import numpy as np
-from .dto import GameItem, Interaction, InteractionRecord, ReviewRecord, ScoredItem
+from .dto import (
+    GameItem, Interaction, InteractionRecord, RecommendationResult,
+    ReviewRecord, ScoredItem,
+)
+from .extensions import (
+    BenchmarkRunInfo, BenchmarkRunView, JSONValue, RecommendationComparison,
+    ScoreMetricObservation, ServingModelInfo,
+)
 from .exceptions import DataValidationError, InvalidParameterError, ModelNotFittedError
 
 
@@ -153,7 +160,7 @@ class BaseMetric(ABC):
     @property
     @abstractmethod
     def name(self) -> str:
-        """Return formatted metric name (e.g., 'Recall@10', 'NDCG@10', 'AUC')."""
+        """Return formatted metric name (e.g., 'Recall@10', 'NDCG@10', 'Precision@10')."""
 
     @abstractmethod
     def compute(
@@ -165,5 +172,98 @@ class BaseMetric(ABC):
         """Compute metric score in [0.0, 1.0] for a single user."""
 
 
-__all__ = ["BaseDataLoader", "BaseRecommender", "BaseMetric", "BaseEvaluator",
-           "InteractionDataset", "IdMapper"]
+class BaseScoreMetric(ABC):
+    """A score-based metric, independent of the cutoff-based BaseMetric.
+
+    The evaluator supplies full ordered candidate IDs and matching finite scores.
+    Undefined results use ScoreMetricObservation(None, reason), not a fake zero.
+    Invalid inputs raise DataValidationError in the concrete implementation.
+    """
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Return a unique score metric name, for example 'AUC'."""
+
+    @abstractmethod
+    def compute(
+        self,
+        ground_truth: frozenset[int],
+        candidate_ids: Sequence[int],
+        scores: Sequence[float],
+    ) -> ScoreMetricObservation:
+        """Compute from the same complete candidate scores used for ranking."""
+
+
+class BenchmarkReportReader(Protocol):
+    """Read saved benchmark reports without fitting, scoring or evaluating."""
+
+    def list_runs(self) -> Sequence[BenchmarkRunInfo]: ...
+
+    def load_run(self, run_id: str) -> BenchmarkRunView: ...
+
+
+class ServingRecommendationProvider(Protocol):
+    """Raw-ID serving surface returned by a registered serving loader.
+
+    The loader/adapter implements this protocol for a single model. It is
+    separate from the internal-ID scoring provider consumed by benchmarks.
+    """
+
+    @property
+    def model_name(self) -> str: ...
+
+    @property
+    def is_ready(self) -> bool: ...
+
+    @property
+    def supports_catalog_filters(self) -> bool: ...
+
+    @property
+    def provenance(self) -> Mapping[str, JSONValue]: ...
+
+    def recommend_games(
+        self,
+        raw_user_id: str,
+        top_k: int = 10,
+        exclude_played: bool = True,
+        genre_filter: Any = None,
+        max_price: float | None = None,
+        *,
+        extra_seen: Sequence[str] = (),
+    ) -> Sequence[RecommendationResult]: ...
+
+
+class MultiModelRecommendationService(Protocol):
+    """Compare registered models while retaining independent model outcomes.
+
+    Shared request errors fail the request. Per-model failures are represented
+    in RecommendationComparison alongside successful model outcomes.
+    """
+
+    @property
+    def is_ready(self) -> bool:
+        """Whether at least one configured model is available."""
+        ...
+
+    def list_models(self) -> tuple[ServingModelInfo, ...]: ...
+
+    def recommend_models(
+        self,
+        raw_user_id: str,
+        *,
+        model_keys: Sequence[str] | None = None,
+        top_k: int = 10,
+        exclude_played: bool = True,
+        genre_filter: Any = None,
+        max_price: float | None = None,
+        extra_seen: Sequence[str] = (),
+    ) -> RecommendationComparison: ...
+
+
+__all__ = [
+    "BaseDataLoader", "BaseRecommender", "BaseMetric", "BaseEvaluator",
+    "InteractionDataset", "IdMapper",
+    "BaseScoreMetric", "BenchmarkReportReader",
+    "ServingRecommendationProvider", "MultiModelRecommendationService",
+]

@@ -14,7 +14,7 @@ from src.contracts.exceptions import (
 )
 from src.service.pretrained import PretrainedDatasetProxy, PretrainedServiceFacade
 from src.service.recommendation_service import RecommendationService
-from tests.service.conftest import (
+from tests.service.helpers import (
     StubIdMapper,
     StubDataset,
     StubModel,
@@ -249,6 +249,7 @@ class TestPretrained(unittest.TestCase):
                 item_mapper=self.data.item_mapper,
                 catalog=self.data._games,
                 user_seen_items={0: {0, 1}, 1: {2}, 2: {3}},
+                user_positive_items={},
                 fallback_model=StubPopularityRecommender(),
                 allow_cold_start_fallback=True,
                 mapping_fingerprint=self.data.mapping_fingerprint,
@@ -267,6 +268,7 @@ class TestPretrained(unittest.TestCase):
             item_mapper=self.data.item_mapper,
             catalog=catalog,
             user_seen_items={0: set(), 1: set(), 2: set()},
+            user_positive_items={},
             fallback_model=fallback,
             allow_cold_start_fallback=True,
             mapping_fingerprint=self.data.mapping_fingerprint,
@@ -386,11 +388,12 @@ class TestPretrained(unittest.TestCase):
             _ = facade.dataset
         self.assertEqual(facade.metadata["data_fingerprint"], "original-training")
 
-    def test_native_uses_explicit_source_train_dataset(self):
+    def test_native_rejects_unattested_source_train_dataset(self):
+        from src.contracts.exceptions import DataValidationError
         recommender = StubRealPretrainedRecommender()
         recommender.train_dataset = self.data
-        facade = PretrainedServiceFacade(recommender)
-        self.assertIs(facade.dataset, self.data)
+        with self.assertRaises(DataValidationError):
+            PretrainedServiceFacade(recommender)
 
     def test_native_records_interaction_for_new_session_user(self):
         recommender = StubRealPretrainedRecommender(allow_cold_start_fallback=True)

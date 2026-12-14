@@ -7,7 +7,7 @@ from src.contracts.exceptions import (
     ModelNotFittedError,
 )
 from src.service.recommendation_service import RecommendationService
-from tests.service.conftest import (
+from tests.service.helpers import (
     StubBPRModel,
     StubDataset,
     StubEvaluator,
