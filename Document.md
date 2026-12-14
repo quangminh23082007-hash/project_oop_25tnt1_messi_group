@@ -381,6 +381,6 @@ python -X utf8 -B -m src.data.data_layer `
 python -X utf8 -B -m src.data.test_data_layer
 python -X utf8 -B -m unittest discover -s tests -p "test_review_quality.py" -v
 python -X utf8 -B -m unittest discover -s tests -p "test_dataset_artifacts.py" -v
-python -X utf8 -B -m unittest discover -s tests -p "test_review_selection.py" -v
+python -X utf8 -B -m unittest discover -s tests -p "test_data_review_selection.py" -v
 python -X utf8 -B -m unittest discover -s tests -p "test_data_evaluation_integration.py" -v
 ```
