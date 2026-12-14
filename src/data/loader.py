@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -22,8 +24,22 @@ from src.data.parsing import (
     text_or_none,
     to_timestamp,
 )
+from src.data.review_quality import (
+    LegacyReviewQualityConfig,
+    LegacyReviewQualityFilter,
+    resolve_legacy_review_filter,
+)
 
 Catalog = Tuple[Dict[str, GameItem], Dict[str, GameStats]]  # (GameItem, GameStats)
+
+
+@dataclass(frozen=True)
+class InteractionEventMetadata:
+    """Metadata gắn đúng từng dòng tương tác (event_id, playtime_minutes, helpfulness)."""
+
+    event_id: Optional[str] = None
+    playtime_minutes: Optional[float] = None
+    helpfulness: Optional[float] = None
 
 
 def _require_source_path(source_path: str) -> Path:
@@ -132,12 +148,14 @@ class ParquetDataLoader(BaseDataLoader):
         game_col: str = "game_id",
         review_col: str = "review",
         chunksize: int = 200_000,
+        review_filter: Optional[Union[LegacyReviewQualityFilter, LegacyReviewQualityConfig]] = None,
     ) -> Tuple[Dict[Tuple[str, str], str], Dict[str, int]]:
         """
         Đọc file review rời (CSV: user, game, review) thành {(user_id, game_id): text}.
         Dùng khi cần nạp text tách riêng khỏi InteractionRecord. Cặp lặp thì giữ dòng đầu tiên.
-        Nội dung text giữ nguyên; dòng trống bị bỏ và đếm trong stats.
+        Nội dung text giữ nguyên nếu không truyền review_filter; dòng trống/bị lọc được đếm trong stats.
         """
+        active_filter = resolve_legacy_review_filter(review_filter)
         path = _require_source_path(reviews_path)
         try:
             header = list(pd.read_csv(path, nrows=0).columns)
@@ -156,7 +174,9 @@ class ParquetDataLoader(BaseDataLoader):
             raise DataValidationError(f"File review thiếu cột {missing}. Các cột hiện có: {header}")
 
         texts: Dict[Tuple[str, str], str] = {}
-        stats = {"rows_read": 0, "rows_blank_text": 0, "rows_duplicate_pair": 0}
+        stats: Dict[str, int] = {"rows_read": 0, "rows_blank_text": 0, "rows_duplicate_pair": 0}
+        if active_filter is not None:
+            stats["rows_filtered_quality"] = 0
         try:
             reader = pd.read_csv(
                 path,
@@ -172,10 +192,22 @@ class ParquetDataLoader(BaseDataLoader):
                     chunk[user_col].tolist(), chunk[game_col].tolist(), chunk[review_col].tolist()
                 ):
                     stats["rows_read"] += 1
-                    text = text_or_none(review)
-                    if text is None:
-                        stats["rows_blank_text"] += 1
-                        continue
+                    if active_filter is None:
+                        text = text_or_none(review)
+                        if text is None:
+                            stats["rows_blank_text"] += 1
+                            continue
+                    else:
+                        decision = active_filter.evaluate(review)
+                        if not decision.accepted:
+                            if decision.reason == "blank":
+                                stats["rows_blank_text"] += 1
+                            else:
+                                stats["rows_filtered_quality"] += 1
+                                reason_key = f"rows_filtered_{decision.reason}"
+                                stats[reason_key] = stats.get(reason_key, 0) + 1
+                            continue
+                        text = decision.text  # type: ignore[assignment]
                     key = (clean_id(user), clean_id(game))
                     if key in texts:
                         stats["rows_duplicate_pair"] += 1
@@ -186,6 +218,165 @@ class ParquetDataLoader(BaseDataLoader):
         except Exception as exc:
             raise DataValidationError(f"Không thể tải review từ CSV: {exc}") from exc
         return texts, stats
+
+    def load_review_texts_by_event(
+        self,
+        reviews_path: str,
+        event_col: str = "event_id",
+        review_col: str = "review",
+        chunksize: int = 200_000,
+    ) -> Tuple[Optional[Dict[str, str]], Dict[str, int]]:
+        """
+        Đọc review gắn theo event_id (nếu tệp CSV có cột event_id).
+        Trả về (None, stats) nếu tệp không có cột event_id (chỉ là dữ liệu pair-level).
+        """
+        path = _require_source_path(reviews_path)
+        try:
+            header = list(pd.read_csv(path, nrows=0).columns)
+        except Exception as exc:
+            raise DataValidationError(f"Không thể đọc file CSV review: {exc}") from exc
+        if event_col not in header:
+            return None, {"rows_read": 0, "rows_blank_text": 0, "rows_duplicate_event": 0}
+        if review_col not in header:
+            review_col = next((c for c in ("review", "text") if c in header), review_col)
+        if review_col not in header:
+            raise DataValidationError(f"File review thiếu cột '{review_col}'. Các cột hiện có: {header}")
+
+        by_event: Dict[str, str] = {}
+        stats = {"rows_read": 0, "rows_blank_text": 0, "rows_duplicate_event": 0}
+        reader = pd.read_csv(
+            path,
+            usecols=[event_col, review_col],
+            dtype=str,
+            na_filter=False,
+            chunksize=chunksize,
+            encoding="utf-8",
+            encoding_errors="replace",
+        )
+        for chunk in reader:
+            for ev_id, review in zip(chunk[event_col].tolist(), chunk[review_col].tolist()):
+                stats["rows_read"] += 1
+                key = clean_id(ev_id)
+                text = text_or_none(review)
+                if not key or text is None:
+                    stats["rows_blank_text"] += 1
+                    continue
+                if key in by_event:
+                    stats["rows_duplicate_event"] += 1
+                    continue
+                by_event[key] = text
+        return by_event, stats
+
+    def load_interactions_with_events(
+        self,
+        source_path: str,
+        *,
+        playtime_source_unit: Optional[str] = None,
+    ) -> Tuple[List[InteractionRecord], List[InteractionEventMetadata], bool]:
+        """
+        Đọc tương tác kèm metadata đúng từng dòng (event_id, playtime_minutes, helpfulness).
+        Trả về (records, event_metadata, has_event_ids) cùng độ dài và thứ tự.
+        """
+        path = _require_source_path(source_path)
+        if not path.is_file():
+            raise DataValidationError(f"Không tìm thấy file tương tác: {source_path}")
+        if path.suffix.lower() != ".parquet":
+            records = self.load_interactions(source_path)
+            return records, [InteractionEventMetadata() for _ in records], False
+
+        self.load_stats = {
+            "rows_read": 0,
+            "rows_skipped_missing_id": 0,
+            "rows_skipped_bad_label": 0,
+        }
+        try:
+            parquet_file = pq.ParquetFile(path)
+        except Exception as exc:
+            raise DataValidationError(f"Không thể đọc {path}: {exc}") from exc
+        names = list(parquet_file.schema.names)
+        columns = self._interaction_columns(names)
+        extra_cols: List[str] = []
+        has_event_id = "event_id" in names
+        has_pt_min = "playtime_minutes" in names
+        has_pt_raw = "playtime" in names
+        has_hf = "helpfulness" in names
+        for col in ("event_id", "playtime_minutes", "playtime", "helpfulness"):
+            if col in names and col not in columns.values():
+                extra_cols.append(col)
+
+        read_cols = list(columns.values()) + extra_cols
+        records: List[InteractionRecord] = []
+        metas: List[InteractionEventMetadata] = []
+        for batch in parquet_file.iter_batches(batch_size=500_000, columns=read_cols):
+            payload = {name: batch[name].to_pylist() for name in read_cols}
+            users = payload[columns["user_id"]]
+            items = payload[columns["item_id"]]
+            ratings = payload.get(columns["rating"]) if "rating" in columns else None
+            recommended = payload.get(columns["recommended"]) if "recommended" in columns else None
+            timestamps = payload.get(columns["timestamp"]) if "timestamp" in columns else None
+            ev_ids = payload.get("event_id") if has_event_id else None
+            pt_mins = payload.get("playtime_minutes") if has_pt_min else None
+            pt_raws = payload.get("playtime") if has_pt_raw else None
+            hfs = payload.get("helpfulness") if has_hf else None
+
+            for idx, (user_id, item_id) in enumerate(zip(users, items)):
+                self.load_stats["rows_read"] += 1
+                user_key = clean_id(user_id)
+                item_key = clean_id(item_id)
+                if not user_key or not item_key:
+                    self.load_stats["rows_skipped_missing_id"] += 1
+                    continue
+
+                label: Optional[float] = None
+                if ratings is not None and not is_missing(ratings[idx]) and str(ratings[idx]).strip() != "":
+                    label = label_from_rating(ratings[idx])
+                if label is None and recommended is not None:
+                    flag = as_recommended(recommended[idx])
+                    if flag is not None:
+                        label = label_from_recommended(flag)
+                if label is None:
+                    self.load_stats["rows_skipped_bad_label"] += 1
+                    continue
+
+                timestamp = to_timestamp(timestamps[idx]) if timestamps is not None else 0
+                records.append(
+                    InteractionRecord(
+                        user_id=user_key,
+                        item_id=item_key,
+                        rating=label,
+                        timestamp=timestamp,
+                    )
+                )
+
+                ev_key = clean_id(ev_ids[idx]) if ev_ids is not None else ""
+                pt_val: Optional[float] = None
+                if pt_mins is not None and not is_missing(pt_mins[idx]):
+                    val = float(pt_mins[idx])
+                    if math.isfinite(val) and val >= 0.0:
+                        pt_val = val
+                elif pt_raws is not None and playtime_source_unit in ("hours", "minutes") and not is_missing(pt_raws[idx]):
+                    val = float(pt_raws[idx])
+                    if math.isfinite(val) and val >= 0.0:
+                        pt_val = val * (60.0 if playtime_source_unit == "hours" else 1.0)
+
+                hf_val: Optional[float] = None
+                if hfs is not None and not is_missing(hfs[idx]):
+                    val = float(hfs[idx])
+                    if math.isfinite(val) and val >= 0.0:
+                        hf_val = val
+
+                metas.append(
+                    InteractionEventMetadata(
+                        event_id=ev_key or None,
+                        playtime_minutes=pt_val,
+                        helpfulness=hf_val,
+                    )
+                )
+
+        self.load_stats["rows_kept"] = len(records)
+        if not records:
+            raise EmptyDatasetError(f"Không có tương tác hợp lệ trong {source_path}.")
+        return records, metas, has_event_id
 
     # ----------------------------------------------------------------- catalog
 
@@ -350,4 +541,4 @@ class ParquetDataLoader(BaseDataLoader):
         return records
 
 
-__all__ = ["ParquetDataLoader", "read_game_catalog", "read_games_json"]
+__all__ = ["InteractionEventMetadata", "ParquetDataLoader", "read_game_catalog", "read_games_json"]
