@@ -2,6 +2,7 @@ import streamlit as st
 
 from src.ui.components.id_selector import select_id
 from src.ui.components.error_handler import handle_ui_error
+from src.ui.components.fallback_control import render_fallback_control
 from src.ui.components.game_card import render_recommendation_card
 from src.ui.data import genre_options, user_id_options
 from src.ui.service_protocol import UIRecommendationService
@@ -20,15 +21,13 @@ def render_recommend_view(service: UIRecommendationService) -> None:
         raw_user_id = select_id("Người chơi", user_id_options(service), key="rec_user_select")
         top_k = st.slider("Top K", min_value=1, max_value=20, value=5)
         exclude_played = st.checkbox("Loại bỏ game đã chơi", value=True)
-        fallback_enabled = st.checkbox(
+        render_fallback_control(
+            st.checkbox,
             "Dùng Popularity khi thiếu hồ sơ cá nhân hóa",
-            value=service.allow_cold_start_fallback,
-            disabled=not service.is_ready,
+            service=service,
             key="rec_allow_fallback",
             help="Hồ sơ yêu thích tường minh của Hybrid vẫn có thể dùng nguồn Content.",
         )
-        if service.is_ready:
-            service.allow_cold_start_fallback = fallback_enabled
 
         catalog_filters = service.supports_catalog_filters
         price_filter = getattr(service, "supports_price_filter", catalog_filters)
