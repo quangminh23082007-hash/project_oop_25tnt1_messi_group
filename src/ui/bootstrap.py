@@ -142,7 +142,9 @@ def create_demo_service() -> RecommendationService:
     return svc
 
 
-SERVICE_MODES = ("demo", *PRETRAINED_MODELS)
+# Hybrid and Best have their own manifest-based loaders; the legacy registry
+# remains the source of the independently comparable pretrained checkpoints.
+SERVICE_MODES = ("demo", *PRETRAINED_MODELS, "hybrid", "best")
 
 
 def default_service_mode() -> str:
@@ -175,7 +177,7 @@ def _create_ui_service(mode: str) -> UIRecommendationService:
             mode="demo",
             supports_catalog_filters=True,
         )
-    if normalized in PRETRAINED_MODELS:
+    if normalized in SERVICE_MODES:
         from src.integration import create_real_service
 
         return create_real_service(normalized)

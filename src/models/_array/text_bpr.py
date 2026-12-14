@@ -6,9 +6,9 @@ import math
 import numpy as np
 
 if __package__:
-    from .matrix_factorization import BPRMatrixFactorization
+    from .matrix_factorization import BPRMatrixFactorization, _guard_fit_lifecycle
 else:
-    from matrix_factorization import BPRMatrixFactorization
+    from matrix_factorization import BPRMatrixFactorization, _guard_fit_lifecycle
 
 
 def text_bpr_loss_and_gradients(p, qi, qj, W, xi, xj, reg, text_reg):
@@ -42,6 +42,7 @@ class TextBPRMatrixFactorization(BPRMatrixFactorization):
     def config(self):
         return {**super().config(), "text_reg": self.text_reg}
 
+    @_guard_fit_lifecycle
     def fit(self, interactions, n_users, n_items, *, item_features,
             observed=None, validation_score=None, verbose=True):
         self._is_fitted = False
@@ -78,10 +79,16 @@ class TextBPRMatrixFactorization(BPRMatrixFactorization):
 
     def score_all(self, user_idx):
         self._check_user(user_idx)
+        mask = getattr(self, "personalized_users", None)
+        if mask is not None and not mask[user_idx]:
+            return self.cold_start_counts.copy()
         if self._effective_items is None:
             self._effective_items = self.Q + self.X @ self.W.T
         return self._effective_items @ self.P[user_idx]
 
     def score(self, user_idx, item_idx):
         self._check_pair(user_idx, item_idx)
+        mask = getattr(self, "personalized_users", None)
+        if mask is not None and not mask[user_idx]:
+            return float(self.cold_start_counts[item_idx])
         return float(self.P[user_idx] @ (self.Q[item_idx] + self.W @ self.X[item_idx]))

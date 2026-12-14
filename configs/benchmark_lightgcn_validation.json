@@ -1,0 +1,32 @@
+{
+  "run_name": "full_retrain_lightgcn_validation",
+  "prepared_dir": "artifacts/full_retrain_v1/prepared",
+  "models": [
+    {
+      "kind": "bpr",
+      "name": "BPR",
+      "model_dir": "artifacts/full_retrain_v1/models/bpr/cpu"
+    },
+    {
+      "kind": "lightgcn",
+      "name": "LightGCN",
+      "model_dir": "artifacts/full_retrain_v1/models/lightgcn/cpu"
+    },
+    {
+      "kind": "cornac_most_pop",
+      "name": "CornacMostPop"
+    }
+  ],
+  "protocol": {
+    "ks": [
+      5,
+      10
+    ]
+  },
+  "benchmark": {
+    "split": "validation",
+    "max_users": 2000,
+    "seed": 42
+  },
+  "output_dir": "results/benchmark"
+}

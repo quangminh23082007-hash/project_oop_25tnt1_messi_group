@@ -1,0 +1,445 @@
+{
+  "artifact": "full_retrain_v1",
+  "fingerprint": "f7d21b3472caf85607f4d5e5fb9ec5530d757c415db7080451570af9ced8fa66",
+  "selected": {
+    "name": "lightgcn",
+    "kind": "base",
+    "base": "lightgcn",
+    "model_dir": "lightgcn/cpu",
+    "weights_sha256": "7811346aff29de18f9f0cd949399b1cffe19a62ccf581c30ba244b753db57f35",
+    "validation": {
+      "recall@10": 0.1174574035031533,
+      "ndcg@10": 0.07627555347924428,
+      "evaluated_users": 2000,
+      "eligible_users": 709758,
+      "candidate_catalog_size": 23089,
+      "candidate_policy": "all train items minus observed history"
+    }
+  },
+  "cases": [
+    {
+      "mode": "hybrid",
+      "user": "!",
+      "allow_fallback": true,
+      "ui_cli_identical": true,
+      "top5": [
+        {
+          "rank": 1,
+          "game_id": "962130",
+          "title": "Grounded",
+          "genres": [
+            "Action",
+            "Adventure"
+          ],
+          "predicted_score": 0.9995243705546101,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Hybrid",
+          "is_fallback": false
+        },
+        {
+          "rank": 2,
+          "game_id": "892970",
+          "title": "Valheim",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Early Access",
+            "Indie",
+            "RPG"
+          ],
+          "predicted_score": 0.9994981891172492,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Hybrid",
+          "is_fallback": false
+        },
+        {
+          "rank": 3,
+          "game_id": "1599340",
+          "title": "Lost Ark",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Free To Play",
+            "Massively Multiplayer",
+            "RPG"
+          ],
+          "predicted_score": 0.9993847362220186,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Hybrid",
+          "is_fallback": false
+        },
+        {
+          "rank": 4,
+          "game_id": "304390",
+          "title": "FOR HONOR™",
+          "genres": [
+            "Action"
+          ],
+          "predicted_score": 0.999280010472575,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Hybrid",
+          "is_fallback": false
+        },
+        {
+          "rank": 5,
+          "game_id": "1144200",
+          "title": "Ready or Not",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Indie"
+          ],
+          "predicted_score": 0.9991883754418118,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Hybrid",
+          "is_fallback": false
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "user": "app:pr22-acceptance-unknown-user",
+      "allow_fallback": true,
+      "ui_cli_identical": true,
+      "top5": [
+        {
+          "rank": 1,
+          "game_id": "990080",
+          "title": "Hogwarts Legacy",
+          "genres": [
+            "Action",
+            "Adventure",
+            "RPG"
+          ],
+          "predicted_score": 70807.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 2,
+          "game_id": "553850",
+          "title": "HELLDIVERS™ 2",
+          "genres": [
+            "Action"
+          ],
+          "predicted_score": 59780.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 3,
+          "game_id": "261550",
+          "title": "Mount & Blade II: Bannerlord",
+          "genres": [
+            "Action",
+            "Indie",
+            "RPG",
+            "Simulation",
+            "Strategy"
+          ],
+          "predicted_score": 55814.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 4,
+          "game_id": "526870",
+          "title": "Satisfactory",
+          "genres": [
+            "Adventure",
+            "Indie",
+            "Simulation",
+            "Strategy"
+          ],
+          "predicted_score": 53858.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 5,
+          "game_id": "1293830",
+          "title": "Forza Horizon 4",
+          "genres": [
+            "Racing"
+          ],
+          "predicted_score": 51516.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        }
+      ]
+    },
+    {
+      "mode": "best",
+      "user": "!",
+      "allow_fallback": true,
+      "ui_cli_identical": true,
+      "top5": [
+        {
+          "rank": 1,
+          "game_id": "892970",
+          "title": "Valheim",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Early Access",
+            "Indie",
+            "RPG"
+          ],
+          "predicted_score": 11.531744956970215,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "lightgcn",
+          "is_fallback": false
+        },
+        {
+          "rank": 2,
+          "game_id": "1966720",
+          "title": "Lethal Company",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Early Access",
+            "Indie"
+          ],
+          "predicted_score": 10.551139831542969,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "lightgcn",
+          "is_fallback": false
+        },
+        {
+          "rank": 3,
+          "game_id": "1599340",
+          "title": "Lost Ark",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Free To Play",
+            "Massively Multiplayer",
+            "RPG"
+          ],
+          "predicted_score": 10.461267471313477,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "lightgcn",
+          "is_fallback": false
+        },
+        {
+          "rank": 4,
+          "game_id": "1818750",
+          "title": "MultiVersus",
+          "genres": [
+            "Action",
+            "Free To Play"
+          ],
+          "predicted_score": 9.619962692260742,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "lightgcn",
+          "is_fallback": false
+        },
+        {
+          "rank": 5,
+          "game_id": "304390",
+          "title": "FOR HONOR™",
+          "genres": [
+            "Action"
+          ],
+          "predicted_score": 9.464481353759766,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "lightgcn",
+          "is_fallback": false
+        }
+      ]
+    },
+    {
+      "mode": "best",
+      "user": "app:pr22-acceptance-unknown-user",
+      "allow_fallback": true,
+      "ui_cli_identical": true,
+      "top5": [
+        {
+          "rank": 1,
+          "game_id": "990080",
+          "title": "Hogwarts Legacy",
+          "genres": [
+            "Action",
+            "Adventure",
+            "RPG"
+          ],
+          "predicted_score": 70807.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 2,
+          "game_id": "553850",
+          "title": "HELLDIVERS™ 2",
+          "genres": [
+            "Action"
+          ],
+          "predicted_score": 59780.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 3,
+          "game_id": "261550",
+          "title": "Mount & Blade II: Bannerlord",
+          "genres": [
+            "Action",
+            "Indie",
+            "RPG",
+            "Simulation",
+            "Strategy"
+          ],
+          "predicted_score": 55814.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 4,
+          "game_id": "526870",
+          "title": "Satisfactory",
+          "genres": [
+            "Adventure",
+            "Indie",
+            "Simulation",
+            "Strategy"
+          ],
+          "predicted_score": 53858.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        },
+        {
+          "rank": 5,
+          "game_id": "1293830",
+          "title": "Forza Horizon 4",
+          "genres": [
+            "Racing"
+          ],
+          "predicted_score": 51516.0,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Popularity",
+          "is_fallback": true
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "user": "app:pr22-acceptance-unknown-user",
+      "allow_fallback": false,
+      "favorite_game_ids": [
+        "1000000"
+      ],
+      "top5": [
+        {
+          "rank": 1,
+          "game_id": "1634860",
+          "title": "Minishoot' Adventures",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Casual",
+            "RPG"
+          ],
+          "predicted_score": 0.7854081392288208,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Content",
+          "is_fallback": true
+        },
+        {
+          "rank": 2,
+          "game_id": "1727180",
+          "title": "NeverAwake",
+          "genres": [
+            "Action",
+            "Indie"
+          ],
+          "predicted_score": 0.7845376133918762,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Content",
+          "is_fallback": true
+        },
+        {
+          "rank": 3,
+          "game_id": "775580",
+          "title": "ITTA",
+          "genres": [
+            "Action",
+            "Adventure",
+            "Indie"
+          ],
+          "predicted_score": 0.775664210319519,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Content",
+          "is_fallback": true
+        },
+        {
+          "rank": 4,
+          "game_id": "1975360",
+          "title": "DRAINUS",
+          "genres": [
+            "Action",
+            "Indie"
+          ],
+          "predicted_score": 0.7753251194953918,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Content",
+          "is_fallback": true
+        },
+        {
+          "rank": 5,
+          "game_id": "1181610",
+          "title": "Roto Force",
+          "genres": [
+            "Action",
+            "Indie"
+          ],
+          "predicted_score": 0.7653807997703552,
+          "price": null,
+          "developer": "Unknown",
+          "model_name": "Content",
+          "is_fallback": true
+        }
+      ]
+    }
+  ],
+  "hybrid_content_weight": 0.1,
+  "source_archive": "results.zip",
+  "archive_metadata_verified": true,
+  "archive_weights_sha256": {
+    "bpr/cpu/weights.npz": "ce9370b90cba7af2d5474e15c90151c995ee4c685850d467855cfb9df9ddfb61",
+    "lightgcn/cpu/weights.npz": "7811346aff29de18f9f0cd949399b1cffe19a62ccf581c30ba244b753db57f35",
+    "content/content.npz": "e20005e50ea1577ade43286881fbf48cf4c80345691d2e6a99ff61c8895d3780"
+  }
+}

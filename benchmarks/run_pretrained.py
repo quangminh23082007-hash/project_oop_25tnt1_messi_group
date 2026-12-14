@@ -29,6 +29,11 @@ FIELDS = {
     "top_k", "exclude_played", "allow_cold_start_fallback",
     "extra_seen", "output_dir",
 }
+# Compatibility names retained for model-side callers. Registry-backed serving
+# and benchmarks include LightGCN; historical reference metrics remain limited
+# to the models actually present in the recorded report.
+MODEL_TYPES = {kind: PRETRAINED_MODEL_TYPES[kind] for kind in ("bpr", "text_bpr")}
+BENCHMARK_MODEL_TYPES = PRETRAINED_MODEL_TYPES
 
 
 def _path(value):
@@ -140,7 +145,8 @@ def _load_model(folder, allow_fallback):
 
 
 def _check_recommendations(
-    rows, repeated, user_id, known_user, history, item_order, config
+    rows, repeated, user_id, known_user, history, item_order, config,
+    *, has_personalized_profile,
 ):
     from src.contracts.dto import RecommendationResult
 
@@ -149,7 +155,13 @@ def _check_recommendations(
     ):
         raise PretrainedReportError("Model must return shared RecommendationResult rows.")
     ids, scores = [], []
-    fallback = not known_user
+    if not isinstance(has_personalized_profile, bool):
+        raise PretrainedReportError("Profile availability must be boolean.")
+    if has_personalized_profile and not known_user:
+        raise PretrainedReportError("An unmapped user cannot have a trained profile.")
+    fallback = not has_personalized_profile
+    if fallback and not config["allow_cold_start_fallback"]:
+        raise PretrainedReportError("Popularity fallback is disabled for users without a trained profile.")
     for rank, row in enumerate(rows, 1):
         if isinstance(row.rank, bool) or not isinstance(row.rank, Integral) or row.rank != rank:
             raise PretrainedReportError("Recommendation ranks must start at 1 and be contiguous.")
@@ -190,6 +202,7 @@ def _check_recommendations(
     audit = {
         "user_id": user_id,
         "known_user": known_user,
+        "has_personalized_profile": has_personalized_profile,
         "is_fallback": fallback,
         "returned_items": len(rows),
         "candidate_count": candidates,
@@ -237,6 +250,7 @@ def run_pretrained(config_path, *, user_ids=None, output_dir=None):
     started = perf_counter()
     for user_id in config["user_ids"]:
         known = user_id in known_users
+        has_profile = model.has_personalized_profile(user_id)
         history = {
             game.item_id for game in model.get_user_played_games(user_id)
         } if known else set()
@@ -250,7 +264,8 @@ def run_pretrained(config_path, *, user_ids=None, output_dir=None):
         rows = model.recommend_games(user_id, **options)
         repeated = model.recommend_games(user_id, **options)
         output, audit = _check_recommendations(
-            rows, repeated, user_id, known, history, item_order, config
+            rows, repeated, user_id, known, history, item_order, config,
+            has_personalized_profile=has_profile,
         )
         recommendations.extend(output)
         users.append(audit)

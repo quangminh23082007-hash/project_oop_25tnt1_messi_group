@@ -10,7 +10,7 @@ import unittest
 import zipfile
 import numpy as np
 from src.contracts import GameItem
-from src.contracts.exceptions import DataValidationError, UnknownUserError
+from src.contracts.exceptions import DataValidationError, InvalidParameterError, UnknownUserError
 from src.models.pretrained import PretrainedRecommender
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +69,30 @@ class PretrainedTests(unittest.TestCase):
         self.assertEqual([r.game_id for r in rows], ['g1', 'g2'])
         self.assertEqual([r.predicted_score for r in rows], [2., 1.])
         self.assertTrue(all(r.is_fallback and r.model_name == 'Popularity' for r in rows))
+
+    def test_public_profile_query_uses_verified_mask_and_legacy_policy(self):
+        legacy = PretrainedRecommender.load(self.bundle)
+        self.assertTrue(legacy.has_personalized_profile('known'))
+        self.assertTrue(legacy.has_personalized_profile('second'))
+        self.assertFalse(legacy.has_personalized_profile('new-account'))
+        with np.load(self.bundle / 'weights.npz', allow_pickle=False) as archive:
+            weights = {name: archive[name] for name in archive.files}
+        weights['personalized_users'] = np.array([True, False])
+        np.savez_compressed(self.bundle / 'weights.npz', **weights)
+        info_path = self.bundle / 'model_info.json'
+        info = json.loads(info_path.read_text(encoding='utf-8'))
+        info['weights_sha256'] = installer.sha256_file(self.bundle / 'weights.npz')
+        info['data_config']['coverage_policy'] = 'all_users'
+        info_path.write_text(json.dumps(info), encoding='utf-8')
+        for allow_fallback in (True, False):
+            with self.subTest(allow_fallback=allow_fallback):
+                model = PretrainedRecommender.load(self.bundle, allow_cold_start_fallback=allow_fallback)
+                self.assertTrue(model.has_personalized_profile('known'))
+                self.assertFalse(model.has_personalized_profile('second'))
+                self.assertFalse(model.has_personalized_profile('new-account'))
+                for invalid in ('', '  ', 0, None):
+                    with self.subTest(invalid=invalid), self.assertRaises(InvalidParameterError):
+                        model.has_personalized_profile(invalid)
 
     def test_strict_mode_can_disable_fallback(self):
         with self.assertRaises(UnknownUserError):

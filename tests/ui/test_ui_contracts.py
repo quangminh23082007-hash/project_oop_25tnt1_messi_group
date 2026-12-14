@@ -25,7 +25,7 @@ def test_bootstrap_service_contract():
 
 def test_mode_aware_bootstrap_defaults_to_demo(monkeypatch):
     monkeypatch.delenv("RECSYS_MODE", raising=False)
-    assert SERVICE_MODES == ("demo", "bpr", "text-bpr", "lightgcn")
+    assert SERVICE_MODES == ("demo", "bpr", "text-bpr", "lightgcn", "hybrid", "best")
     assert default_service_mode() == "demo"
 
     service = get_service("demo")

@@ -25,7 +25,7 @@ def main() -> None:
     mode_labels = {"demo": "Demo", **{
         kind: f"Benchmark Kaggle · {spec.display_name}"
         for kind, spec in PRETRAINED_MODELS.items()
-    }}
+    }, "hybrid": "Hybrid BPR", "best": "Best theo validation"}
     try:
         default_mode = default_service_mode()
     except RecSysError as exc:
@@ -54,21 +54,35 @@ def main() -> None:
         service = get_service(service_mode)
     except (RecSysError, OSError, ValueError) as exc:
         st.error(f"Không thể khởi tạo chế độ {mode_labels[service_mode]}: {exc}")
-        st.caption("Hãy kiểm tra model_info.json và weights.npz trong artifacts/models.")
+        artifact_root = (
+            "artifacts/full_retrain_v1/models"
+            if service_mode in ("hybrid", "best") else "artifacts/models"
+        )
+        st.caption(f"Hãy kiểm tra bundle và manifest trong {artifact_root}.")
         st.stop()
 
     if service_mode != "demo":
         with st.sidebar:
-            message = (
-                f"Checkpoint {mode_labels[service_mode]} trên benchmark Kaggle. "
-                "ID nguồn chưa được xác minh là tài khoản Steam."
-            )
+            if service_mode in ("hybrid", "best") and service.is_ready:
+                selected_name = getattr(service, "selected_model_name", service.model_name)
+                source = getattr(service, "checkpoint_source", "full_retrain_v1")
+                message = f"{mode_labels[service_mode]} · {selected_name} · {source}."
+            else:
+                message = f"Checkpoint {mode_labels[service_mode]} trên benchmark Kaggle."
+            message += " ID nguồn chưa được xác minh là tài khoản Steam."
             if service.is_ready:
                 st.success(message)
             else:
                 st.warning(f"{message} Bundle đã chọn chưa tải được.")
 
-    st.caption(f"Demo · {service.model_name}" if service_mode == "demo" else mode_labels[service_mode])
+    if service_mode in ("hybrid", "best") and service.is_ready:
+        st.caption(
+            f"{mode_labels[service_mode]} · "
+            f"{getattr(service, 'selected_model_name', service.model_name)} · "
+            f"{getattr(service, 'checkpoint_source', 'full_retrain_v1')}"
+        )
+    else:
+        st.caption(f"Demo · {service.model_name}" if service_mode == "demo" else mode_labels[service_mode])
 
     if not service.is_ready:
         st.warning(
