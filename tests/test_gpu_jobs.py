@@ -25,12 +25,38 @@ sys.exit(int(sys.argv[2]))
 """
 
 
+def _is_transient_windows_sharing_violation(error):
+    """Recognize a direct lock or Python 3.10's rmtree NotADirectory wrapper."""
+    if os.name != 'nt':
+        return False
+    if isinstance(error, PermissionError):
+        return getattr(error, 'winerror', None) == 32
+    # Do not retry arbitrary filesystem errors merely because an older sharing
+    # violation is still attached as their context.
+    if not isinstance(error, NotADirectoryError) or getattr(error, 'winerror', None) != 267:
+        return False
+    pending = [error]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, PermissionError) and getattr(current, 'winerror', None) == 32:
+            return True
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return False
+
+
 def cleanup_test_directory(directory, *, timeout=.5):
     """Allow only transient Windows sharing violations after child/stream checks.
 
     A reaped TerminateProcess child can briefly leave its log awaiting Windows
     handle cleanup. Instrumented stress runs reproduced this with every owned
-    process stopped and every Python log stream closed. Retry only WinError 32,
+    process stopped and every Python log stream closed. Python 3.10 can wrap
+    the sharing violation in NotADirectoryError 267. Retry only a verified lock,
     with a deadline; persistent locks and unrelated cleanup errors still fail.
     """
     deadline = time.monotonic() + timeout
@@ -38,8 +64,8 @@ def cleanup_test_directory(directory, *, timeout=.5):
         try:
             directory.cleanup()
             return
-        except PermissionError as error:
-            if (os.name != 'nt' or getattr(error, 'winerror', None) != 32
+        except OSError as error:
+            if (not _is_transient_windows_sharing_violation(error)
                     or time.monotonic() >= deadline):
                 raise
             time.sleep(.01)
@@ -161,6 +187,91 @@ class GPUJobTests(unittest.TestCase):
              patch('tests.test_gpu_jobs.time.sleep') as sleep,self.assertRaises(PermissionError):
             cleanup_test_directory(directory)
         self.assertEqual(directory.cleanup.call_count,1);sleep.assert_not_called()
+
+    def test_windows_cleanup_retries_python310_wrapped_sharing_violation(self):
+        for link in ('__context__', '__cause__'):
+            with self.subTest(link=link):
+                original=PermissionError('file still shared');original.winerror=32
+                intermediate=PermissionError('rmtree unlink retry');intermediate.winerror=32
+                intermediate.__context__=original
+                wrapped=NotADirectoryError('rmtree wrapper');wrapped.winerror=267
+                setattr(wrapped,link,intermediate)
+                directory=unittest.mock.Mock()
+                directory.cleanup.side_effect=[wrapped,None]
+                with patch('tests.test_gpu_jobs.os.name','nt'), \
+                     patch('tests.test_gpu_jobs.time.sleep') as sleep:
+                    cleanup_test_directory(directory)
+                self.assertEqual(directory.cleanup.call_count,2)
+                sleep.assert_called_once_with(.01)
+
+    def test_windows_cleanup_preserves_wrapped_error_when_deadline_expires(self):
+        original=PermissionError('file still shared');original.winerror=32
+        wrapped=NotADirectoryError('rmtree wrapper');wrapped.winerror=267
+        wrapped.__context__=original
+        directory=unittest.mock.Mock();directory.cleanup.side_effect=wrapped
+        with patch('tests.test_gpu_jobs.os.name','nt'), \
+             patch('tests.test_gpu_jobs.time.monotonic',side_effect=[0,.1,.5]), \
+             patch('tests.test_gpu_jobs.time.sleep') as sleep, \
+             self.assertRaises(NotADirectoryError) as caught:
+            cleanup_test_directory(directory)
+        self.assertIs(caught.exception,wrapped)
+        self.assertEqual(directory.cleanup.call_count,2)
+        sleep.assert_called_once_with(.01)
+
+    def test_windows_cleanup_does_not_retry_unrelated_filesystem_errors(self):
+        lock=PermissionError('old sharing violation');lock.winerror=32
+        denied=PermissionError('access denied');denied.winerror=5
+        bare=NotADirectoryError('not a directory');bare.winerror=267
+        other_context=NotADirectoryError('not a directory');other_context.winerror=267
+        other_context.__context__=denied
+        historical_lock=PermissionError('access denied');historical_lock.winerror=5
+        historical_lock.__context__=lock
+        missing=FileNotFoundError('missing file');missing.__context__=lock
+        wrong_code=NotADirectoryError('different directory error');wrong_code.winerror=3
+        wrong_code.__context__=lock
+        for error in (denied,bare,other_context,historical_lock,missing,wrong_code):
+            with self.subTest(error=error):
+                directory=unittest.mock.Mock();directory.cleanup.side_effect=error
+                with patch('tests.test_gpu_jobs.os.name','nt'), \
+                     patch('tests.test_gpu_jobs.time.sleep') as sleep, \
+                     self.assertRaises(type(error)) as caught:
+                    cleanup_test_directory(directory)
+                self.assertIs(caught.exception,error)
+                self.assertEqual(directory.cleanup.call_count,1)
+                sleep.assert_not_called()
+
+    def test_cleanup_exception_chain_is_cycle_safe(self):
+        for has_lock in (False,True):
+            with self.subTest(has_lock=has_lock):
+                first=NotADirectoryError('first wrapper');first.winerror=267
+                second=NotADirectoryError('second wrapper');second.winerror=267
+                first.__context__=second;second.__context__=first
+                if has_lock:
+                    lock=PermissionError('file still shared');lock.winerror=32
+                    second.__cause__=lock
+                directory=unittest.mock.Mock();directory.cleanup.side_effect=[first,None]
+                with patch('tests.test_gpu_jobs.os.name','nt'), \
+                     patch('tests.test_gpu_jobs.time.sleep') as sleep:
+                    if has_lock:
+                        cleanup_test_directory(directory)
+                    else:
+                        with self.assertRaises(NotADirectoryError):cleanup_test_directory(directory)
+                self.assertEqual(directory.cleanup.call_count,2 if has_lock else 1)
+                self.assertEqual(sleep.call_count,1 if has_lock else 0)
+
+    def test_cleanup_does_not_retry_windows_error_codes_outside_windows(self):
+        lock=PermissionError('file still shared');lock.winerror=32
+        wrapped=NotADirectoryError('rmtree wrapper');wrapped.winerror=267
+        wrapped.__cause__=lock
+        for error in (lock,wrapped):
+            with self.subTest(error=error):
+                directory=unittest.mock.Mock();directory.cleanup.side_effect=error
+                with patch('tests.test_gpu_jobs.os.name','posix'), \
+                     patch('tests.test_gpu_jobs.time.sleep') as sleep, \
+                     self.assertRaises(type(error)):
+                    cleanup_test_directory(directory)
+                self.assertEqual(directory.cleanup.call_count,1)
+                sleep.assert_not_called()
 
     def test_launch_cleanup_terminate_error_does_not_skip_wait_or_stream_closure(self):
         real_open=Path.open;real_popen=subprocess.Popen;writers=[];children=[]

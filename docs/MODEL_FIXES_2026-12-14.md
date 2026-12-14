@@ -59,8 +59,8 @@ handoff branch; keep future Model pushes on `models` without extra branches.
 
 ## Validation and limits
 
-- Final whole-repository run: **785 passed, 962 subtests passed, 21 skipped**
-  (118.22 seconds). Twenty optional checks require absent Cornac; one requires
+- Latest whole-repository run: **790 passed, 974 subtests passed, 21 skipped**
+  (214.77 seconds). Twenty optional checks require absent Cornac; one requires
   Windows symlink privileges. Skips are not counted as passes. The environment
   has Torch CPU, pandas, PyArrow and Streamlit; no GPU training was run.
 - The common checklist/lifecycle patch also applies to PR #22 head `2a7d652`
@@ -95,3 +95,31 @@ Phase 2 additions, which require the shared v2.1 DTOs in this consolidated check
 `src/models/text_features.py`, and `tests/test_model_registry.py` /
 `tests/test_feature_bundles.py`. Older standalone Model checkouts must include
 the shared contract dependency before applying these native additions.
+
+## Follow-up: wrapped cleanup errors on Windows / Python 3.10
+
+The review of `c9667c1` identified a remaining test-helper compatibility defect:
+`TemporaryDirectory.cleanup()` can raise `NotADirectoryError` (WinError 267)
+whose cause/context contains `PermissionError` (WinError 32). The original
+helper caught only a direct `PermissionError`, so that wrapped case escaped
+without retrying. The earlier passing Windows runs used Python 3.13 and did
+not cover Python 3.10's wrapped exception form.
+
+`tests/test_gpu_jobs.py` now accepts only a direct sharing violation or the
+specific WinError 267 wrapper containing a sharing violation. It traverses
+both cause and context with cycle protection. The original 0.5-second deadline
+and exception are preserved; unrelated access errors, bare directory errors,
+non-Windows failures and persistent locks still fail. Existing process-stop,
+log-handle, scheduler-status and directory-cleanup assertions remain enabled.
+
+The reported `267 -> 32 -> 32` chain was reproduced before the fix (one cleanup
+attempt followed by failure) and succeeds afterward (two attempts). Regression
+tests cover wrapped context/cause, cycles, deadlines and unrelated errors.
+This follow-up changes test cleanup only, with no training or scoring changes.
+Python 3.10 itself is not installed in the checked environment; its reported
+exception structure is reproduced deterministically under Python 3.13.
+
+Follow-up verification: the GPU-job file passes **17 tests and 27 subtests**.
+Independent repetition passed **50 real child-failure/cleanup runs** and
+**20 wrapped-exception regression runs**, with no failures or errors. The
+whole-repository result above includes this follow-up's regressions.
