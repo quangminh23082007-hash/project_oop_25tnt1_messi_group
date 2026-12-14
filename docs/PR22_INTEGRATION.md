@@ -5,6 +5,9 @@ This branch merges both histories without replacing the existing Service/UI appl
 - Service/UI input: `4dbbcb7a0cff68bc81e218861617e77c1828e814` (`handoff/service-ui-pr22`).
 - Model input: `2a7d652dd318a16a1317bc4b12e85a1aeaf14a6f` (PR #22, `models`).
 - Review target: `handoff/service-ui-pr22`; merge into `integration` only after Service/UI review.
+- Active Model source: the existing `models` branch and PR #22. PR #23 is
+  superseded by this consolidated workflow. Keep subsequent Model commits on
+  `models`; do not create additional remote Model branches.
 
 ## Install the artifacts
 

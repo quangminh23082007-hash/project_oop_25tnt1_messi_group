@@ -4,8 +4,10 @@ Scope: Model-owned code and inference audit only. Based on PR #23 head
 `48886834797afe6c65015a6be30d8d172408cd1c` and the supplied
 `PR_FIX_CHECKLIST_2026-12-14.md`. No Data, Evaluation metric, Service/UI,
 contract DTO, dataset, trained-weight or training-default changes are included.
-`min_user=3` remains unchanged. Delivery targets only PR #23's source branch;
-no changes to main, integration, models or the handoff branch are included.
+`min_user=3` remains unchanged. The Model work is now consolidated on the
+existing `models` branch and PR #22, targeting `handoff/service-ui-pr22`.
+PR #23 is superseded. No changes are pushed to main, integration or the
+handoff branch; keep future Model pushes on `models` without extra branches.
 
 ## Fixed checklist defects
 
@@ -70,7 +72,8 @@ no changes to main, integration, models or the handoff branch are included.
   APIs, built and reloaded the new Model feature bundle, then fitted a tiny
   TextBPR and verified finite ordered scores. The encoder was a deterministic
   test callable; this was not Qwen inference or a quality benchmark.
-- PR #23 still lacks Data's `artifacts.py` and `review_quality.py`. Full native
+- This consolidated Model checkout still lacks Data's `artifacts.py` and
+  `review_quality.py`. Full native
   dataset/quality-cap benchmark execution requires the Data integration; Model
   reports the missing dependency instead of substituting a different pipeline.
   The Data validator defects listed in the checklist remain Data-owned.
@@ -87,8 +90,8 @@ Common PR #22 / PR #23 fixes: `benchmarks/run_pretrained.py`,
 `src/models/_array/{matrix_factorization,text_bpr,torch_training}.py`, and their
 inference/profile/GPU/lifecycle regressions.
 
-Phase 2 additions, which require the shared v2.1 DTOs already in PR #23:
+Phase 2 additions, which require the shared v2.1 DTOs in this consolidated checkout:
 `src/models/registry.py`, `src/models/feature_bundles.py`, the reexports in
 `src/models/text_features.py`, and `tests/test_model_registry.py` /
-`tests/test_feature_bundles.py`. Do not apply these native additions to the old
-standalone Model branch without its shared contract dependency.
+`tests/test_feature_bundles.py`. Older standalone Model checkouts must include
+the shared contract dependency before applying these native additions.
