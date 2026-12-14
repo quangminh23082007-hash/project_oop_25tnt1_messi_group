@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -388,12 +389,13 @@ def build_dataset_bundle(
     bundle_fp = ext.canonical_sha256(manifest_body)
     manifest = ext.DatasetManifest(bundle_fingerprint=bundle_fp, **manifest_body)
     bundle = ext.DatasetBundle(splits=splits, manifest=manifest)
-    validate_dataset_bundle(bundle)
-
+    _CATALOG_META_BY_CATALOG[train._catalog] = (snapshot_at_utc, source_stats_scope)
     if review_evidence:
         _IN_MEMORY_BUNDLE_EVIDENCE[manifest.bundle_fingerprint] = tuple(
             sorted(review_evidence, key=lambda r: (r.item_id, r.user_id))
         )
+    validate_dataset_bundle(bundle)
+
     if output_dir is not None:
         _publish_bundle_files(Path(output_dir), manifest, payloads)
         _LOADED_BUNDLE_DIRS[manifest.bundle_fingerprint] = Path(output_dir).resolve()
@@ -537,6 +539,50 @@ def validate_dataset_bundle(bundle: DatasetBundle) -> None:
         if key != st.item_id or key not in train.games:
             raise DataValidationError(f"GameStats key {key!r} không hợp lệ hoặc không thuộc catalog.")
 
+    for name in ("validation", "test"):
+        ds_other: InteractionDataset = getattr(splits, name)
+        if dict(ds_other.games) != dict(train.games) or dict(ds_other.game_stats) != dict(train.game_stats):
+            raise DataValidationError(f"Catalog/GameStats ở split '{name}' không đồng nhất với tập train.")
+
+    # Tính lại catalog_fingerprint và toàn bộ payload dựng lại được từ bundle trong bộ nhớ
+    catalog_obj = getattr(train, "_catalog", None)
+    snapshot_at_utc, source_stats_scope = (
+        _CATALOG_META_BY_CATALOG.get(catalog_obj, (None, "catalog_source"))
+        if catalog_obj is not None
+        else (None, "catalog_source")
+    )
+    in_mem_evidence = _IN_MEMORY_BUNDLE_EVIDENCE.get(manifest.bundle_fingerprint, ())
+    rebuilt_payloads, actual_catalog_fp = _build_payload_map(
+        splits,
+        snapshot_at_utc=snapshot_at_utc,
+        source_stats_scope=source_stats_scope,
+        review_evidence=in_mem_evidence,
+    )
+    if actual_catalog_fp != manifest.catalog_fingerprint:
+        raise DataValidationError(
+            "catalog_fingerprint trong manifest không khớp dữ liệu catalog/GameStats/synthetic thực tế."
+        )
+
+    refs_by_name = {ref.logical_name: ref for ref in manifest.artifact_refs}
+    for logical_name, (_, _, raw_bytes, expected_records) in rebuilt_payloads.items():
+        ref = refs_by_name.get(logical_name)
+        if ref is None:
+            raise DataValidationError(f"Manifest thiếu artifact_ref '{logical_name}'.")
+        actual_sha = _sha256_bytes(raw_bytes)
+        actual_size = len(raw_bytes)
+        if ref.sha256 != actual_sha:
+            raise DataValidationError(
+                f"Checksum artifact_ref '{logical_name}' không khớp nội dung thực tế trong bộ nhớ."
+            )
+        if ref.size_bytes != actual_size:
+            raise DataValidationError(
+                f"Kích thước artifact_ref '{logical_name}' không khớp nội dung thực tế trong bộ nhớ."
+            )
+        if expected_records is not None and ref.records is not None and ref.records != expected_records:
+            raise DataValidationError(
+                f"Số bản ghi artifact_ref '{logical_name}' ({ref.records}) không khớp thực tế ({expected_records})."
+            )
+
 
 def load_dataset_bundle(manifest_path: Path) -> DatasetBundle:
     """Nạp và xác minh đầy đủ native DatasetBundle từ file manifest.json."""
@@ -664,6 +710,7 @@ def load_dataset_bundle(manifest_path: Path) -> DatasetBundle:
     if actual_catalog_fp != manifest.catalog_fingerprint:
         raise DataValidationError("catalog_fingerprint không khớp dữ liệu catalog đã nạp.")
     catalog = _rebuild_catalog(games, stats, synthetic_ids)
+    _CATALOG_META_BY_CATALOG[catalog] = (snapshot_at_utc, source_stats_scope)
 
     stride = max(item_mapper.size, 1)
     loaded_splits: Dict[str, InteractionDataset] = {}
@@ -754,6 +801,7 @@ def load_dataset_bundle(manifest_path: Path) -> DatasetBundle:
 
 _LOADED_BUNDLE_DIRS: Dict[str, Path] = {}
 _IN_MEMORY_BUNDLE_EVIDENCE: Dict[str, Tuple[ReviewEvidence, ...]] = {}
+_CATALOG_META_BY_CATALOG: "weakref.WeakKeyDictionary[Any, Tuple[Optional[str], str]]" = weakref.WeakKeyDictionary()
 
 
 def get_bundle_directory(bundle: DatasetBundle) -> Optional[Path]:

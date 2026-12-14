@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pandas as pd
 
+from src.contracts.dto import DatasetSplits
 from src.contracts.exceptions import DataValidationError
 from src.contracts.extensions import DatasetBundle
 from src.data import DataPipeline, load_dataset_bundle, validate_dataset_bundle
+from src.data.artifacts import compute_bundle_fingerprint
 
 
 def _build_sample_inputs(root: Path) -> tuple[Path, Path, Path]:
@@ -164,6 +168,43 @@ class TestDatasetArtifacts(unittest.TestCase):
 
             # Xác nhận khôi phục xong nạp lại bình thường
             load_dataset_bundle(manifest_path)
+
+    def test_validate_in_memory_rejects_mutated_report_and_fake_catalog_fingerprint(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games_path, inter_path, reviews_path = _build_sample_inputs(root)
+            bundle = DataPipeline().prepare_bundle(
+                str(games_path),
+                str(inter_path),
+                reviews_path=str(reviews_path),
+                playtime_source_unit="hours",
+                playtime_basis="at_review",
+            )
+            validate_dataset_bundle(bundle)
+
+            # Case 1: Thay bundle.splits.report nhưng giữ nguyên artifact_ref dataset_report cũ
+            tampered_report = dict(bundle.splits.report)
+            tampered_report["tampered"] = True
+            tampered_splits = DatasetSplits(
+                train=bundle.splits.train,
+                validation=bundle.splits.validation,
+                test=bundle.splits.test,
+                report=tampered_report,
+            )
+            bad_report_bundle = DatasetBundle(splits=tampered_splits, manifest=bundle.manifest)
+            with self.assertRaises(DataValidationError):
+                validate_dataset_bundle(bad_report_bundle)
+
+            # Case 2: Giả manifest.catalog_fingerprint rồi tính lại bundle_fingerprint cho manifest
+            fake_catalog_fp = hashlib.sha256(b"fake-catalog").hexdigest()
+            manifest_with_fake_cat = replace(bundle.manifest, catalog_fingerprint=fake_catalog_fp)
+            rehashed_manifest = replace(
+                manifest_with_fake_cat,
+                bundle_fingerprint=compute_bundle_fingerprint(manifest_with_fake_cat),
+            )
+            bad_cat_bundle = DatasetBundle(splits=bundle.splits, manifest=rehashed_manifest)
+            with self.assertRaises(DataValidationError):
+                validate_dataset_bundle(bad_cat_bundle)
 
 
 if __name__ == "__main__":
