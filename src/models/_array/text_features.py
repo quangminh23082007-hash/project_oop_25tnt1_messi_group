@@ -14,6 +14,7 @@ import numpy as np
 
 from .data import PreparedData, file_sha256, write_json
 from .models import positive_int
+from ..review_selection import ReviewCandidate, select_reviews
 
 
 QWEN_DIMENSIONS = {
@@ -178,8 +179,11 @@ class QwenSentenceEncoder:
 
 
 def _text_source(data_dir, data):
-    source = Path(data_dir) / "train_reviews.jsonl"
     text_info = data.report.get("text", {})
+    filename = text_info.get("file", "train_reviews.jsonl")
+    if filename not in ("train_reviews.jsonl", "train_reviews.jsonl.gz"):
+        raise ValueError("Unsupported training text filename")
+    source = Path(data_dir) / filename
     if not source.is_file() or not text_info.get("sha256"):
         raise ValueError("Training review text is missing; run prepare with real reviews first")
     if file_sha256(source) != text_info["sha256"]:
@@ -193,7 +197,10 @@ def _review_records(source, data):
     if data.n_users * data.n_items > np.iinfo(np.int64).max:
         raise ValueError("ID mapping is too large to validate review pairs")
     observed_codes = np.unique(observed[:, 0] * data.n_items + observed[:, 1])
-    with source.open(encoding="utf-8") as handle:
+    positives = data.arrays["train"]
+    positive_codes = np.unique(positives[:, 0] * data.n_items + positives[:, 1])
+    import gzip
+    with (gzip.open(source, "rt", encoding="utf-8") if source.suffix == ".gz" else source.open(encoding="utf-8")) as handle:
         for line_number, line in enumerate(handle, 1):
             try:
                 row = json.loads(line)
@@ -212,15 +219,24 @@ def _review_records(source, data):
                 raise ValueError("Training review game ID does not match its item index")
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("Training text must contain nonempty cleaned review strings")
-            yield i, text
+            positive_position = int(np.searchsorted(positive_codes, code))
+            label = int(positive_position < len(positive_codes) and positive_codes[positive_position] == code)
+            if "rating" in row and (isinstance(row["rating"], bool) or row["rating"] not in (0, 1) or row["rating"] != label):
+                raise ValueError("Training review label does not match TRAIN interactions")
+            if "recommended" in row:
+                value = row["recommended"]
+                if not isinstance(value, (bool, int)) or value not in (0, 1) or int(value) != label:
+                    raise ValueError("Training review recommended label does not match TRAIN interactions")
+            yield ReviewCandidate(int(i), text, label, row.get("language") or "unknown")
 
 
 def build_text_features(data_dir, out, *, model_name="Qwen/Qwen3-Embedding-4B",
                         revision=None, device="cuda:0", batch_size=2, max_tokens=256,
                         max_reviews_per_item=4, embedding_dimension=None,
                         local_files_only=False, encoder=None, devices=None,
-                        chunk_size=64, worker_timeout=600):
-    """Stream the first capped reviews per item in the prepared file's fixed order.
+                        chunk_size=64, worker_timeout=600, selection="first",
+                        selection_seed=42, aggregation="mean", clean_reviews=False):
+    """Encode a capped, validated selection of TRAIN review documents.
 
     Every selected review is a training observation, including negative reviews.
     Review embeddings are normalized, averaged per game, then normalized again.
@@ -239,10 +255,13 @@ def build_text_features(data_dir, out, *, model_name="Qwen/Qwen3-Embedding-4B",
         raise ValueError("Feature output must be a new or empty folder")
     data = PreparedData.load(data_dir)
     source, text_sha = _text_source(data_dir, data)
-    # Fail before downloading/loading billions of weights when there is no text.
-    records = _review_records(source, data)
-    first = next(records, None)
-    if first is None:
+    if aggregation not in ("mean", "sentiment-concat"):
+        raise ValueError("aggregation must be mean or sentiment-concat")
+    # Consume and validate every TRAIN row before loading a large encoder.
+    records, selection_info = select_reviews(
+        _review_records(source, data), max_reviews_per_item=max_reviews_per_item,
+        selection=selection, selection_seed=selection_seed, clean_reviews=clean_reviews)
+    if not records:
         raise ValueError("No training review text. Train ordinary BPR now, or add real reviews first")
     owned = encoder is None
     if encoder is None and devices is not None:
@@ -256,74 +275,92 @@ def build_text_features(data_dir, out, *, model_name="Qwen/Qwen3-Embedding-4B",
             embedding_dimension=embedding_dimension, local_files_only=local_files_only,
         )
     try:
-        return _aggregate_features(data, destination, records, first, encoder,
-                                   batch_size, max_reviews_per_item, text_sha, started)
+        return _aggregate_features(data, destination, records, encoder,
+                                   batch_size, max_reviews_per_item, text_sha, started,
+                                   selection_info, aggregation)
     finally:
         if owned and callable(getattr(encoder, "close", None)):
             encoder.close()
 
 
-def _aggregate_features(data, destination, records, first, encoder,
-                        batch_size, max_reviews_per_item, text_sha, started):
+def _aggregate_features(data, destination, records, encoder,
+                        batch_size, max_reviews_per_item, text_sha, started,
+                        selection_info, aggregation):
     dimension = positive_int(encoder.dimension, "encoder.dimension")
     dispatch_size = positive_int(getattr(encoder, "dispatch_size", batch_size), "dispatch_size")
     sums = np.zeros((data.n_items, dimension), dtype=np.float32)
+    positive_sums = np.zeros_like(sums)
+    negative_sums = np.zeros_like(sums)
     counts = np.zeros(data.n_items, dtype=np.int64)
-    pending_texts, pending_items = [], []
-    encoded = total = capped = 0
+    positive_counts = np.zeros_like(counts)
+    negative_counts = np.zeros_like(counts)
+    pending = []
+    encoded = 0
     next_progress = 1000
 
     def flush():
         nonlocal encoded, next_progress
-        if not pending_texts:
+        if not pending:
             return
-        values = np.asarray(encoder.encode(pending_texts), dtype=np.float32)
-        if values.shape != (len(pending_texts), dimension) or not np.isfinite(values).all():
+        values = np.asarray(encoder.encode([row.text for row in pending]), dtype=np.float32)
+        if values.shape != (len(pending), dimension) or not np.isfinite(values).all():
             raise ValueError("Encoder returned an invalid shape or non-finite vectors")
         if (np.linalg.norm(values.astype(np.float64), axis=1) <= 1e-12).any():
             raise ValueError("Encoder returned a zero vector for nonempty review text")
-        np.add.at(sums, pending_items, _normalize_rows(values))
-        encoded += len(pending_texts)
-        pending_texts.clear()
-        pending_items.clear()
+        values = _normalize_rows(values)
+        for row, value in zip(pending, values):
+            sums[row.item] += value
+            counts[row.item] += 1
+            if row.label == 1:
+                positive_sums[row.item] += value
+                positive_counts[row.item] += 1
+            elif row.label == 0:
+                negative_sums[row.item] += value
+                negative_counts[row.item] += 1
+            elif aggregation == "sentiment-concat":
+                raise ValueError("sentiment-concat requires explicit binary TRAIN labels")
+        encoded += len(pending)
+        pending.clear()
         if encoded >= next_progress:
             print(f"Encoded {encoded:,} reviews in {time.perf_counter() - started:.1f}s", flush=True)
             next_progress = encoded + 1000
 
-    from itertools import chain
-    for i, text in chain((first,), records):
-        total += 1
-        if counts[i] >= max_reviews_per_item:
-            capped += 1
-            continue
-        counts[i] += 1
-        pending_texts.append(text)
-        pending_items.append(i)
-        if len(pending_texts) >= dispatch_size:
+    for row in records:
+        pending.append(row)
+        if len(pending) >= dispatch_size:
             flush()
     flush()
-    X = _normalize_rows(sums)
+    positive_X, negative_X = _normalize_rows(positive_sums), _normalize_rows(negative_sums)
+    X = (_normalize_rows(np.concatenate((positive_X, negative_X), axis=1))
+         if aggregation == "sentiment-concat" else _normalize_rows(sums))
     destination.mkdir(parents=True, exist_ok=True)
     features_file = destination / "features.npz"
-    np.savez_compressed(features_file, X=X, review_counts=counts)
+    np.savez_compressed(features_file, X=X, review_counts=counts,
+                        positive_features=positive_X, negative_features=negative_X,
+                        positive_review_counts=positive_counts, negative_review_counts=negative_counts)
     info = {
         "format_version": 1,
         "data_fingerprint": data.report["fingerprint"],
         "train_reviews_sha256": text_sha,
         "features_sha256": file_sha256(features_file),
         "encoder": dict(encoder.info),
-        "aggregation": "L2-normalized mean of normalized review vectors",
-        "selection": "first N per item in prepared train_reviews.jsonl order",
+        "aggregation": ("concatenate normalized positive/negative means, then L2 normalize"
+                        if aggregation == "sentiment-concat" else "L2-normalized mean of normalized review vectors"),
+        "aggregation_mode": aggregation,
+        "selection": ("first N per item in prepared train_reviews.jsonl order"
+                      if selection_info["selection"] == "first" else "seeded hash samples balanced across source-language/explicit-label buckets"),
+        "selection_info": selection_info,
         "max_reviews_per_item": max_reviews_per_item,
         "batch_size": batch_size,
         "dispatch_size": dispatch_size,
-        "train_reviews_available": total,
+        "train_reviews_available": selection_info["reviews_available"],
         "reviews_encoded": encoded,
-        "reviews_skipped_by_cap": capped,
+        "reviews_skipped_by_cap": selection_info["reviews_skipped_by_cap"],
         "items_with_text": int((counts > 0).sum()),
         "items_with_zero_features": int((np.linalg.norm(X, axis=1) <= 1e-12).sum()),
         "n_items": data.n_items,
-        "dimension": dimension,
+        "dimension": X.shape[1],
+        "encoder_dimension": dimension,
         "dtype": str(X.dtype),
         "feature_build_seconds": time.perf_counter() - started,
     }
@@ -349,6 +386,11 @@ def load_text_features(data_dir, features_dir):
     dimension = positive_int(info.get("dimension"), "feature dimension")
     with np.load(feature_file, allow_pickle=False) as archive:
         X, counts = archive["X"].copy(), archive["review_counts"].copy()
+        channel_names = ("positive_features", "negative_features", "positive_review_counts", "negative_review_counts")
+        present = [name in archive for name in channel_names]
+        if any(present) and not all(present):
+            raise ValueError("Feature cache has incomplete label channels")
+        channels = {name: archive[name].copy() for name in channel_names} if all(present) else {}
     if (info.get("n_items") != data.n_items or X.shape != (data.n_items, dimension)
             or X.dtype != np.float32 or not np.isfinite(X).all()):
         raise ValueError("Invalid cached feature matrix")
@@ -360,4 +402,23 @@ def load_text_features(data_dir, features_dir):
         raise ValueError("Cached features must have unit norm or be zero for missing text")
     if np.any(X[counts == 0] != 0):
         raise ValueError("Games without review text must have zero features")
+    if channels:
+        encoder_dimension = positive_int(info.get("encoder_dimension"), "encoder_dimension")
+        for label in ("positive", "negative"):
+            values, label_counts = channels[f"{label}_features"], channels[f"{label}_review_counts"]
+            if (values.shape != (data.n_items, encoder_dimension) or values.dtype != np.float32
+                    or not np.isfinite(values).all() or label_counts.shape != counts.shape
+                    or label_counts.dtype.kind not in "iu" or (label_counts < 0).any()):
+                raise ValueError("Invalid cached label channel")
+            label_norms = np.linalg.norm(values, axis=1)
+            if not np.all(np.isclose(label_norms, 0, atol=1e-6) | np.isclose(label_norms, 1, atol=1e-5)):
+                raise ValueError("Cached label features must be normalized")
+            if np.any(values[label_counts == 0] != 0):
+                raise ValueError("Label features without reviews must be zero")
+        if not np.array_equal(channels["positive_review_counts"] + channels["negative_review_counts"], counts):
+            raise ValueError("Label counts do not match total review counts")
+        if info.get("aggregation_mode") == "sentiment-concat":
+            expected = _normalize_rows(np.concatenate((channels["positive_features"], channels["negative_features"]), axis=1))
+            if X.shape != expected.shape or not np.allclose(X, expected, atol=1e-6):
+                raise ValueError("Concatenated features do not match their label channels")
     return X, info

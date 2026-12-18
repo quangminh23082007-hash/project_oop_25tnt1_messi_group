@@ -14,6 +14,8 @@ from numbers import Integral, Real
 from pathlib import Path
 from time import perf_counter
 
+from src.pretrained_catalog import PRETRAINED_MODEL_TYPES
+
 from .pretrained_report import (
     PretrainedReportError,
     load_recorded_validation,
@@ -27,10 +29,11 @@ FIELDS = {
     "top_k", "exclude_played", "allow_cold_start_fallback",
     "extra_seen", "output_dir",
 }
-MODEL_TYPES = {
-    "bpr": "BPRMatrixFactorization",
-    "text_bpr": "TextBPRMatrixFactorization",
-}
+# Compatibility names retained for model-side callers. Registry-backed serving
+# and benchmarks include LightGCN; historical reference metrics remain limited
+# to the models actually present in the recorded report.
+MODEL_TYPES = {kind: PRETRAINED_MODEL_TYPES[kind] for kind in ("bpr", "text_bpr")}
+BENCHMARK_MODEL_TYPES = PRETRAINED_MODEL_TYPES
 
 
 def _path(value):
@@ -83,8 +86,8 @@ def _config(config_path, user_ids, output_dir):
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", config["run_name"]) is None:
         raise PretrainedReportError("run_name must use 1-80 letters, digits, dots, underscores or hyphens.")
     config["model"] = config["model"].replace("-", "_")
-    if config["model"] not in MODEL_TYPES:
-        raise PretrainedReportError("model must be bpr or text_bpr.")
+    if config["model"] not in PRETRAINED_MODEL_TYPES:
+        raise PretrainedReportError(f"model must be one of: {', '.join(PRETRAINED_MODEL_TYPES)}.")
     top_k = config["top_k"]
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
         raise PretrainedReportError("top_k must be a positive integer.")
@@ -106,7 +109,7 @@ def _bundle_context(folder, user_ids, selected_model):
     info, checksum = _read_object(info_path)
     if info.get("format_version") != 3 or info.get("representation") != "compact":
         raise PretrainedReportError("Expected a format-3 compact CPU bundle.")
-    if info.get("model_type") != MODEL_TYPES[selected_model]:
+    if info.get("model_type") != PRETRAINED_MODEL_TYPES[selected_model]:
         raise PretrainedReportError("Selected model does not match the bundle type.")
     users = _ids(info.get("user_ids"), "bundle.user_ids")
     items = _ids(info.get("item_ids"), "bundle.item_ids")
@@ -142,7 +145,8 @@ def _load_model(folder, allow_fallback):
 
 
 def _check_recommendations(
-    rows, repeated, user_id, known_user, history, item_order, config
+    rows, repeated, user_id, known_user, history, item_order, config,
+    *, has_personalized_profile,
 ):
     from src.contracts.dto import RecommendationResult
 
@@ -151,7 +155,13 @@ def _check_recommendations(
     ):
         raise PretrainedReportError("Model must return shared RecommendationResult rows.")
     ids, scores = [], []
-    fallback = not known_user
+    if not isinstance(has_personalized_profile, bool):
+        raise PretrainedReportError("Profile availability must be boolean.")
+    if has_personalized_profile and not known_user:
+        raise PretrainedReportError("An unmapped user cannot have a trained profile.")
+    fallback = not has_personalized_profile
+    if fallback and not config["allow_cold_start_fallback"]:
+        raise PretrainedReportError("Popularity fallback is disabled for users without a trained profile.")
     for rank, row in enumerate(rows, 1):
         if isinstance(row.rank, bool) or not isinstance(row.rank, Integral) or row.rank != rank:
             raise PretrainedReportError("Recommendation ranks must start at 1 and be contiguous.")
@@ -192,6 +202,7 @@ def _check_recommendations(
     audit = {
         "user_id": user_id,
         "known_user": known_user,
+        "has_personalized_profile": has_personalized_profile,
         "is_fallback": fallback,
         "returned_items": len(rows),
         "candidate_count": candidates,
@@ -239,6 +250,7 @@ def run_pretrained(config_path, *, user_ids=None, output_dir=None):
     started = perf_counter()
     for user_id in config["user_ids"]:
         known = user_id in known_users
+        has_profile = model.has_personalized_profile(user_id)
         history = {
             game.item_id for game in model.get_user_played_games(user_id)
         } if known else set()
@@ -252,7 +264,8 @@ def run_pretrained(config_path, *, user_ids=None, output_dir=None):
         rows = model.recommend_games(user_id, **options)
         repeated = model.recommend_games(user_id, **options)
         output, audit = _check_recommendations(
-            rows, repeated, user_id, known, history, item_order, config
+            rows, repeated, user_id, known, history, item_order, config,
+            has_personalized_profile=has_profile,
         )
         recommendations.extend(output)
         users.append(audit)
@@ -334,13 +347,14 @@ def _benchmark_config(config_path, split, max_users, output_dir):
     models = config["models"]
     if not isinstance(models, list) or not models:
         raise PretrainedReportError("models must be a nonempty list.")
+    supported_kinds = (*PRETRAINED_MODEL_TYPES, "cornac_most_pop")
     labels, kinds = set(), []
     for spec in models:
         if not isinstance(spec, dict):
             raise PretrainedReportError("Each model specification must be an object.")
         kind = spec.get("kind")
-        if kind not in ("bpr", "text_bpr", "cornac_most_pop"):
-            raise PretrainedReportError("Supported benchmark kinds: bpr, text_bpr, cornac_most_pop.")
+        if kind not in supported_kinds:
+            raise PretrainedReportError(f"Supported benchmark kinds: {', '.join(supported_kinds)}.")
         fields = {"kind", "name"} if kind == "cornac_most_pop" else {"kind", "name", "model_dir"}
         if set(spec) != fields:
             raise PretrainedReportError(f"{kind} model fields must be {sorted(fields)}.")
@@ -353,7 +367,7 @@ def _benchmark_config(config_path, split, max_users, output_dir):
             spec["model_dir"] = str(_path(spec["model_dir"]))
     if "cornac_most_pop" not in kinds:
         raise PretrainedReportError("The benchmark requires an actual Cornac MostPop model.")
-    if not any(kind in ("bpr", "text_bpr") for kind in kinds):
+    if not any(kind in PRETRAINED_MODEL_TYPES for kind in kinds):
         raise PretrainedReportError("The benchmark requires a saved model from the project.")
     config["prepared_dir"] = str(_path(config["prepared_dir"]))
     config["output_dir"] = str(_path(config["output_dir"] if output_dir is None else output_dir))
@@ -438,7 +452,7 @@ def run_benchmark(config_path, *, split=None, max_users=None, output_dir=None):
                 spec["model_dir"], prepared, name=spec["name"]
             )
             load_seconds = perf_counter() - started
-            if provider.model_type != MODEL_TYPES[spec["kind"]]:
+            if provider.model_type != PRETRAINED_MODEL_TYPES[spec["kind"]]:
                 raise PretrainedReportError(
                     f"{spec['name']} bundle type does not match {spec['kind']}."
                 )
@@ -509,7 +523,7 @@ def run_benchmark(config_path, *, split=None, max_users=None, output_dir=None):
         "models": model_reports,
         "output_directory": str(destination),
     }
-    return save_results(results, destination, run_metadata)
+    return save_results(results, destination, run_metadata, bind_summary=True)
 
 
 def main(argv=None):

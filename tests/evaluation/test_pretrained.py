@@ -48,6 +48,7 @@ def reference(info, selected="bpr"):
         entry = metadata(name)
         if name == selected:
             entry = copy.deepcopy(info)
+        entry["data_config"] = copy.deepcopy(info["data_config"])
         for field in ("user_ids", "item_ids", "catalog", "history"):
             entry.pop(field, None)
         entry.update(num_users=2, num_items=4)
@@ -181,17 +182,21 @@ class PretrainedIntegrationTests(unittest.TestCase):
         self.output = self.root / "results"
         self.build_bundle()
 
-    def build_bundle(self, model="bpr"):
+    def build_bundle(self, model="bpr", personalized_users=None):
         self.bundle.mkdir(parents=True, exist_ok=True)
         np = self.numpy
-        np.savez_compressed(
-            self.bundle / "weights.npz",
+        weights = dict(
             P=np.array([[1.0, 0.0], [0.0, 1.0]]),
             R=np.array([[3.0, 0.0], [2.0, 0.0], [1.0, 4.0], [0.0, 3.0]]),
             popularity=np.array([3.0, 2.0, 1.0, 0.0]),
             train_seen=np.array([[0, 0], [0, 1], [1, 2]], dtype=np.int64),
         )
+        if personalized_users is not None:
+            weights["personalized_users"] = np.asarray(personalized_users, dtype=bool)
+        np.savez_compressed(self.bundle / "weights.npz", **weights)
         info = metadata(model)
+        if personalized_users is not None:
+            info["data_config"]["coverage_policy"] = "all_users"
         info["weights_sha256"] = hashlib.sha256((self.bundle / "weights.npz").read_bytes()).hexdigest()
         write_json(self.bundle / "model_info.json", info)
         write_json(self.reference_path, reference(info, selected=model))
@@ -249,7 +254,65 @@ class PretrainedIntegrationTests(unittest.TestCase):
         self.assertEqual([row["game_id"] for row in rows], ["g1", "g2"])
         checks = json.loads(paths["inference_checks"].read_text(encoding="utf-8"))
         self.assertFalse(checks["users"][0]["known_user"])
+        self.assertFalse(checks["users"][0]["has_personalized_profile"])
         self.assertTrue(checks["users"][0]["is_fallback"])
+
+    def test_profile_mask_drives_inference_audit_without_changing_known_membership(self):
+        for model_name in ("bpr", "text_bpr"):
+            with self.subTest(model=model_name):
+                self.build_bundle(model_name, personalized_users=[True, False])
+                self.config.update(user_ids=["known", "second", "unknown"],
+                                   allow_cold_start_fallback=True, top_k=2)
+                paths = self.run_config()
+                rows = self.recommendations(paths)
+                audits = json.loads(paths["inference_checks"].read_text(encoding="utf-8"))["users"]
+                self.assertEqual([row["known_user"] for row in audits], [True, True, False])
+                self.assertEqual([row["has_personalized_profile"] for row in audits], [True, False, False])
+                self.assertEqual([row["is_fallback"] for row in audits], [False, True, True])
+                self.assertEqual([row["history_count"] for row in audits], [2, 1, 0])
+                self.assertTrue(all(all(row["checks"].values()) for row in audits))
+                for row in rows:
+                    warm = row["user_id"] == "known"
+                    self.assertEqual(row["model_name"], model_name if warm else "Popularity")
+                    self.assertEqual(row["is_fallback"], "False" if warm else "True")
+                self.assertEqual([row["game_id"] for row in rows if row["user_id"] == "second"], ["g0", "g1"])
+
+    def test_mapped_user_without_profile_requires_fallback_permission(self):
+        self.build_bundle(personalized_users=[True, False])
+        self.config["user_ids"] = ["second"]
+        with self.assertRaises(self.errors.UnknownUserError):
+            self.run_config()
+        self.assert_no_exports()
+        # A trained mapped profile remains usable with fallback disabled.
+        self.config["user_ids"] = ["known"]
+        paths = self.run_config()
+        checks = json.loads(paths["inference_checks"].read_text(encoding="utf-8"))
+        self.assertTrue(checks["users"][0]["has_personalized_profile"])
+        self.assertFalse(checks["users"][0]["is_fallback"])
+
+    def test_cold_profile_source_and_flags_are_still_checked(self):
+        self.build_bundle(personalized_users=[True, False])
+        self.config.update(user_ids=["second"], allow_cold_start_fallback=True)
+        model = self.pretrained.PretrainedRecommender.load(self.bundle)
+        valid = model.recommend_games("second", top_k=10)
+        for changed in (replace(valid[0], is_fallback=False),
+                        replace(valid[0], model_name="bpr")):
+            with self.subTest(row=changed):
+                with patch.object(self.pretrained.PretrainedRecommender,
+                                  "recommend_games", return_value=[changed, *valid[1:]]):
+                    with self.assertRaises(PretrainedReportError):
+                        self.run_config()
+                self.assert_no_exports()
+        # Audit must reject fallback when disabled even if a broken model
+        # bypasses its own cold-start check (including empty recommendations).
+        self.config["allow_cold_start_fallback"] = False
+        for rows in (valid, []):
+            with self.subTest(rows=rows):
+                with patch.object(self.pretrained.PretrainedRecommender,
+                                  "recommend_games", return_value=rows):
+                    with self.assertRaisesRegex(PretrainedReportError, "fallback is disabled"):
+                        self.run_config()
+                self.assert_no_exports()
 
     def test_compact_text_bpr_inference_needs_no_encoder_or_training(self):
         self.build_bundle("text_bpr")
@@ -285,6 +348,7 @@ class PretrainedIntegrationTests(unittest.TestCase):
                 replace(valid[0], rank=2, predicted_score=1.0),
             ],
             "fallback_flag": [replace(valid[0], is_fallback=True), valid[1]],
+            "model_name": [replace(valid[0], model_name="Popularity"), valid[1]],
         }
         for case, rows in malformed.items():
             with self.subTest(case=case):

@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import html
 import json
+from itertools import islice, zip_longest
 import math
 from numbers import Integral, Real
 from pathlib import Path
@@ -43,7 +44,7 @@ def fingerprint(mapping, arrays):
         arr = np.ascontiguousarray(arrays[name], dtype="<i8")
         digest.update(name.encode())
         digest.update(str(arr.shape).encode())
-        digest.update(arr.tobytes())
+        digest.update(arr.reshape(-1).view(np.uint8))
     return digest.hexdigest()
 
 
@@ -215,6 +216,45 @@ def _pairs_from_query(db, query):
                        count=count * 2).reshape(-1, 2)
 
 
+def _source_language(row):
+    """Keep declared source language; never infer language from names or text."""
+    values = []
+    for field in ("language", "review_language"):
+        value = row.get(field)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"{field} must be a string or null")
+        value = value.strip().casefold()
+        if value and value != "unknown":
+            values.append(value)
+    if len(set(values)) > 1:
+        raise ValueError("language and review_language disagree")
+    return values[0] if values else ""
+
+
+def _merge_language(previous, current, *, context):
+    if previous and current and previous != current:
+        raise ValueError(f"Conflicting review language for {context}")
+    return previous or current
+
+
+def _content_labels(value, field):
+    """Retain labels only; numeric tag popularity weights are never features."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [value]
+    if isinstance(value, dict) and field == "tags":
+        value = list(value)  # Some Steam exports map tag names to vote counts.
+    if not isinstance(value, (list, tuple)) or any(not isinstance(v, str) for v in value):
+        raise ValueError(f"{field} must contain string labels")
+    return sorted({v.strip() for v in value if v.strip()}, key=lambda v: (v.casefold(), v))
+
+
 def _catalog(games, item_ids, stats):
     wanted = set(item_ids)
     catalog = {}
@@ -229,7 +269,7 @@ def _catalog(games, item_ids, stats):
             if item in catalog:
                 raise ValueError(f"Duplicate game_id in metadata: {item}")
             title = row.get("title", row.get("name", item))
-            categories = row.get("genres", [])
+            categories = row.get("categories", [])
             if isinstance(categories, str):
                 try:
                     categories = json.loads(categories)
@@ -241,6 +281,20 @@ def _catalog(games, item_ids, stats):
             catalog[item] = {"title": title.strip() if isinstance(title, str) and title.strip() else item,
                              "categories": [str(x) for x in categories],
                              "image_url": image if isinstance(image, str) else None}
+            for field in ("price", "currency", "price_observed_at", "price_status", "developer"):
+                if field in row:
+                    catalog[item][field] = row[field]
+            # Optional content comes from this same metadata row. Keep it separate
+            # from the legacy display fields and never retain aggregate ratings.
+            if "genres" in row:
+                catalog[item]["genres"] = _content_labels(row["genres"], "genres")
+            if "tags" in row:
+                catalog[item]["tags"] = _content_labels(row["tags"], "tags")
+            description = next((row[field] for field in
+                ("description", "short_description", "detailed_description")
+                if row.get(field) not in (None, "")), None)
+            if description is not None:
+                catalog[item]["description"] = clean_review_text(description)
     stats["train_items_missing_metadata"] = len(wanted) - len(catalog)
     for item in item_ids:
         catalog.setdefault(item, {"title": item, "categories": [], "image_url": None})
@@ -249,7 +303,8 @@ def _catalog(games, item_ids, stats):
 
 def prepare(interactions, out, *, games=None, reviews=None, split="random",
             allow_unverified_users=False, verified_user_ids=False, user_fraction=1.0, seed=42,
-            min_user=3, min_item=2, train_fraction=0.8, validation_fraction=0.1):
+            min_user=3, min_item=2, train_fraction=0.8, validation_fraction=0.1,
+            coverage_policy="positive_core", source_mapping=None, review_conflicts="error", compress_reviews=False):
     """Prepare canonical Steam interactions and optional separately keyed text.
 
     Duplicate interactions with matching labels and timestamps are collapsed;
@@ -258,12 +313,18 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
     timestamps or nonempty inline text fail instead of silently rewriting history.
     `validation_seen` contains TRAIN + validation observations for test exclusion.
     """
+    if coverage_policy not in ("positive_core", "all_users"):
+        raise ValueError("coverage_policy must be positive_core or all_users")
+    if coverage_policy == "all_users" and (split not in ("random", "provided") or min_user != 1 or min_item != 1 or user_fraction != 1):
+        raise ValueError("all_users requires random split, min_user=min_item=1, and user_fraction=1")
     positive_int(min_user, "min_user")
     positive_int(min_item, "min_item")
     if isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0:
         raise ValueError("seed must be a nonnegative integer")
     seed = int(seed)
-    if split not in ("random", "chronological"):
+    if review_conflicts not in ("error", "first"):
+        raise ValueError("Invalid review_conflicts policy")
+    if split not in ("random", "chronological", "provided"):
         raise ValueError("split must be random or chronological")
     if not isinstance(allow_unverified_users, bool):
         raise ValueError("allow_unverified_users must be boolean")
@@ -286,8 +347,15 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
     with tempfile.TemporaryDirectory(prefix="prepare_", dir=destination) as temp:
         db = sqlite3.connect(str(Path(temp) / "dedup.sqlite"))
         try:
-            db.execute("CREATE TABLE events (u TEXT, i TEXT, p INTEGER, t INTEGER, x TEXT, xt INTEGER, s TEXT, PRIMARY KEY(u,i)) WITHOUT ROWID")
+            db.execute("CREATE TABLE events (u TEXT, i TEXT, p INTEGER, t INTEGER, x TEXT, xt INTEGER, s TEXT, l TEXT, PRIMARY KEY(u,i)) WITHOUT ROWID")
             for row in table_rows(interactions):
+                if split == "provided":
+                    required = {"user_id", "item_id", "rating", "timestamp", "split"}
+                    if not required.issubset(row):
+                        raise ValueError("Provided interactions require user_id,item_id,rating,timestamp,split")
+                    row = dict(row, game_id=row["item_id"], recommended=row["rating"], timestamp_ms=row["timestamp"])
+                    if row["split"] not in ("train", "validation", "test"):
+                        raise ValueError("Unknown supplied split label")
                 stats["input_interactions"] += 1
                 u, identity = _user(row, allow_unverified_users, verified_user_ids)
                 if "game_id" not in row or "recommended" not in row:
@@ -300,15 +368,22 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
                     stats["outside_user_sample"] += 1
                     continue
                 x = clean_review_text(row.get("review", row.get("text")))
-                phase = _random_split(seed, u, i, train_fraction, validation_fraction) if split == "random" else ""
+                language = _source_language(row)
+                phase = row["split"] if split == "provided" else (_random_split(seed, u, i, train_fraction, validation_fraction) if split == "random" else "")
                 try:
-                    db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?)", (u, i, p, t, x, t if x else None, phase))
+                    db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)", (u, i, p, t, x, t if x else None, phase, language))
                 except sqlite3.IntegrityError:
-                    previous = db.execute("SELECT p,t,x FROM events WHERE u=? AND i=?", (u, i)).fetchone()
+                    if split == "provided":
+                        raise ValueError("Provided split contains a duplicate or overlapping user/item pair")
+                    previous = db.execute("SELECT p,t,x,l FROM events WHERE u=? AND i=?", (u, i)).fetchone()
                     if previous[:2] != (p, t) or (previous[2] and x and previous[2] != x):
                         raise ValueError(f"Conflicting duplicate interaction for user {u!r}, game {i!r}; resolve duplicate snapshots before preparation")
+                    language = _merge_language(previous[3], language,
+                                               context=f"user {u!r}, game {i!r}")
                     if x and not previous[2]:
-                        db.execute("UPDATE events SET x=?,xt=? WHERE u=? AND i=?", (x, t, u, i))
+                        db.execute("UPDATE events SET x=?,xt=?,l=? WHERE u=? AND i=?", (x, t, language, u, i))
+                    elif language != previous[3]:
+                        db.execute("UPDATE events SET l=? WHERE u=? AND i=?", (language, u, i))
                     stats["duplicate_rows_removed"] += 1
                 stats["accepted_before_dedup"] += 1
                 if stats["accepted_before_dedup"] % 100000 == 0:
@@ -326,18 +401,72 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
                 if train_end_ms >= validation_end_ms:
                     raise ValueError("Chronological cutoffs coincide; use more distinct timestamps or different fractions")
                 db.execute("UPDATE events SET s=CASE WHEN t<? THEN 'train' WHEN t<? THEN 'validation' ELSE 'test' END", (train_end_ms, validation_end_ms))
+            stats["source_users"] = db.execute("SELECT COUNT(DISTINCT u) FROM events").fetchone()[0]
+            stats["source_items"] = db.execute("SELECT COUNT(DISTINCT i) FROM events").fetchone()[0]
+            if coverage_policy == "all_users" and split != "provided":
+                # Freeze coverage anchors BEFORE training/review joining. Positive
+                # users get one positive TRAIN edge; negative-only users keep history.
+                db.execute("CREATE TABLE anchors (u TEXT,i TEXT,PRIMARY KEY(u,i)) WITHOUT ROWID")
+                db.execute("""INSERT INTO anchors SELECT u,
+                    COALESCE(MIN(CASE WHEN p=1 THEN i END), MIN(i)) FROM events GROUP BY u
+                    HAVING MAX(CASE WHEN s='train' AND p=1 THEN 1 ELSE 0 END)=0
+                    AND (MAX(p)=1 OR MAX(CASE WHEN s='train' THEN 1 ELSE 0 END)=0)""")
+                stats["user_anchor_promotions"] = db.execute(
+                    "UPDATE events SET s='train' WHERE (u,i) IN (SELECT u,i FROM anchors) AND s!='train'").rowcount
+                db.execute("DELETE FROM anchors")
+                # Include every source item, without inventing positive labels.
+                db.execute("""INSERT INTO anchors SELECT
+                    COALESCE(MIN(CASE WHEN p=1 THEN u END), MIN(u)), i FROM events GROUP BY i
+                    HAVING MAX(CASE WHEN s='train' THEN 1 ELSE 0 END)=0""")
+                stats["item_anchor_promotions"] = db.execute(
+                    "UPDATE events SET s='train' WHERE (u,i) IN (SELECT u,i FROM anchors)").rowcount
+                db.execute("DROP TABLE anchors")
             db.execute("CREATE TABLE core (u TEXT,i TEXT,PRIMARY KEY(u,i)) WITHOUT ROWID")
             db.execute("INSERT INTO core SELECT u,i FROM events WHERE s='train' AND p=1")
             stats["train_positive_before_core"] = db.execute("SELECT COUNT(*) FROM core").fetchone()[0]
             db.execute("CREATE INDEX core_item ON core(i)")
-            while True:
+            while coverage_policy == "positive_core":
                 deleted = db.execute("""DELETE FROM core WHERE
                     u IN (SELECT u FROM core GROUP BY u HAVING COUNT(*) < ?) OR
                     i IN (SELECT i FROM core GROUP BY i HAVING COUNT(*) < ?)""", (min_user, min_item)).rowcount
                 if not deleted:
                     break
-            users = [row[0] for row in db.execute("SELECT DISTINCT u FROM core ORDER BY u")]
-            items = [row[0] for row in db.execute("SELECT DISTINCT i FROM core ORDER BY i")]
+            mapping_table = "events" if coverage_policy == "all_users" else "core"
+            users = [row[0] for row in db.execute(f"SELECT DISTINCT u FROM {mapping_table} ORDER BY u")]
+            items = [row[0] for row in db.execute(f"SELECT DISTINCT i FROM {mapping_table} ORDER BY i")]
+            if source_mapping is not None:
+                supplied = json.loads(Path(source_mapping).read_text(encoding="utf-8"))
+                if not isinstance(supplied, dict):
+                    raise ValueError("Supplied mapping must be an object")
+                mapped_users, mapped_items = supplied.get("user_raw_ids"), supplied.get("item_raw_ids")
+                # Verify the ENTIRE supplied mapping against the unfiltered source
+                # before taking a core subset. Corruption in a dropped user's IDs
+                # must not be hidden by filtering. Sorting costs one reference
+                # list, while the source IDs stream from SQLite without a huge set.
+                for mapped, column in ((mapped_users, "u"), (mapped_items, "i")):
+                    if not isinstance(mapped, list) or any(not isinstance(raw, str) or not raw.strip() for raw in mapped):
+                        raise ValueError("Supplied mapping IDs must be nonblank string lists")
+                    ordered = sorted(mapped)
+                    if any(left == right for left, right in zip(ordered, islice(ordered, 1, None))):
+                        raise ValueError("Supplied mapping contains duplicate IDs")
+                    source_cursor = db.execute(f"SELECT DISTINCT {column} FROM events ORDER BY {column}")
+                    try:
+                        source_ids = (row[0] for row in source_cursor)
+                        if any(left != right for left, right in zip_longest(ordered, source_ids)):
+                            raise ValueError("Supplied mapping does not match the source split IDs")
+                    finally:
+                        # A mismatching stream can stop early. Explicit closure
+                        # releases SQLite's handle before Windows temp cleanup.
+                        source_cursor.close()
+                    del ordered
+                if coverage_policy == "all_users":
+                    users, items = mapped_users, mapped_items
+                else:
+                    retained_users, retained_items = set(users), set(items)
+                    users = [raw for raw in mapped_users if raw in retained_users]
+                    items = [raw for raw in mapped_items if raw in retained_items]
+                    del retained_users, retained_items
+                del supplied, mapped_users, mapped_items
             if not users or len(items) < 2:
                 raise ValueError("Too few train positives after core filtering; increase user_fraction or reduce min counts; BPR needs two items")
             db.execute("CREATE TABLE users (u TEXT PRIMARY KEY,idx INTEGER) WITHOUT ROWID")
@@ -360,6 +489,16 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
                                       "excluded_cold_positive_reviews": positives - eligible,
                                       "eligible_positive_fraction": eligible / positives if positives else 0.0,
                                       "eligible_users": int(len(np.unique(arrays[phase][:, 0])))}
+            if coverage_policy == "all_users" and len(np.unique(arrays["train_seen"][:, 0])) != len(users):
+                raise ValueError("Provided split leaves users without TRAIN history; refusing to move holdout rows")
+            stats["retained_users"] = len(users)
+            stats["retained_items"] = len(items)
+            stats["users_removed_by_core"] = stats["source_users"] - len(users)
+            stats["items_removed_by_core"] = stats["source_items"] - len(items)
+            stats["users_with_positive_train"] = int(len(np.unique(arrays["train"][:, 0])))
+            stats["users_without_positive_train"] = len(users) - stats["users_with_positive_train"]
+            for value in split_stats.values():
+                value["actual_fraction"] = value["all_reviews"] / total
             catalog = _catalog(games, items, stats)
             # Discard non-training text before joining any external review source.
             db.execute("UPDATE events SET x='' WHERE s!='train'")
@@ -375,12 +514,19 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
                         stats["empty_review_rows"] += 1
                         continue
                     t = _timestamp(row.get("timestamp_ms"), required=split == "chronological")
-                    existing = db.execute(f"SELECT e.x,e.xt {mapped} WHERE e.u=? AND e.i=? AND e.s='train'", (u, i)).fetchone()
+                    existing = db.execute(f"SELECT e.x,e.xt,e.l,e.p {mapped} WHERE e.u=? AND e.i=? AND e.s='train'", (u, i)).fetchone()
                     if existing is None:
                         stats["reviews_not_mapped_training_pairs"] += 1
                         continue
                     if split == "chronological" and t >= train_end_ms:
                         stats["reviews_after_training_cutoff"] += 1
+                        continue
+                    if "recommended" in row and int(parse_recommended(row["recommended"])) != existing[3]:
+                        raise ValueError(f"Review recommended label disagrees for training pair {u!r}, {i!r}")
+                    language = _merge_language(existing[2], _source_language(row),
+                                               context=f"training pair {u!r}, {i!r}")
+                    if existing[0] and existing[0] != x and review_conflicts == "first":
+                        stats["conflicting_train_review_rows_skipped"] += 1
                         continue
                     if existing[0] and existing[0] != x:
                         raise ValueError(f"Conflicting review texts for training pair {u!r}, {i!r}; supply one as-of review snapshot")
@@ -388,22 +534,33 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
                         stats["duplicate_review_rows"] += 1
                         # Matching snapshots use the earliest known availability
                         # time, independent of file ordering (null means unknown).
-                        if t is not None and (existing[1] is None or t < existing[1]):
-                            db.execute("UPDATE events SET xt=? WHERE u=? AND i=?", (t, u, i))
+                        earliest = t if t is not None and (existing[1] is None or t < existing[1]) else existing[1]
+                        db.execute("UPDATE events SET xt=?,l=? WHERE u=? AND i=?", (earliest, language, u, i))
                         continue
-                    db.execute("UPDATE events SET x=?,xt=? WHERE u=? AND i=?", (x, t, u, i))
-            text_path = destination / "train_reviews.jsonl"
+                    db.execute("UPDATE events SET x=?,xt=?,l=? WHERE u=? AND i=?", (x, t, language, u, i))
+            text_path = destination / ("train_reviews.jsonl.gz" if compress_reviews else "train_reviews.jsonl")
             stats["train_reviews_with_text"] = 0
-            with text_path.open("w", encoding="utf-8") as handle:
-                query = f"SELECT u.idx,i.idx,e.i,e.x,e.xt {mapped} WHERE e.s='train' AND e.x!='' ORDER BY e.xt,e.u,e.i"
-                for u, i, original, text, timestamp in db.execute(query):
-                    record = {"user_idx": u, "item_idx": i, "game_id": original, "text": text, "timestamp_ms": timestamp}
+            with (gzip.open(text_path, "wt", encoding="utf-8") if compress_reviews else text_path.open("w", encoding="utf-8")) as handle:
+                query = f"SELECT u.idx,i.idx,e.i,e.x,e.xt,e.p,e.l {mapped} WHERE e.s='train' AND e.x!='' ORDER BY e.xt,e.u,e.i"
+                for u, i, original, text, timestamp, recommended, language in db.execute(query):
+                    record = {"user_idx": u, "item_idx": i, "game_id": original, "text": text,
+                              "timestamp_ms": timestamp, "recommended": bool(recommended),
+                              "language": language or "unknown"}
                     handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                     stats["train_reviews_with_text"] += 1
             stats["eligible_train_reviews_without_text"] = len(arrays["train_seen"]) - stats["train_reviews_with_text"]
         finally:
             db.close()
     limitations = []
+    if coverage_policy == "all_users":
+        limitations.append("All source users keep TRAIN history. Single-review users are not held-out evaluation users. Users without positive TRAIN history use popularity fallback.")
+    if split == "provided":
+        limitations.append(
+            "Supplied split labels and mapping order are preserved exactly; requested random split ratios do not resplit these data."
+            if coverage_policy == "all_users" else
+            "Supplied split labels are preserved for retained pairs; TRAIN-positive core filtering produces a new mapping/fingerprint with retained IDs in original source order. Requested random split ratios do not resplit these data.")
+    if review_conflicts == "first":
+        limitations.append("Conflicting text snapshots: first nonempty source CSV record per exact TRAIN pair is retained. Source text lacks snapshot timestamps/labels; agreement with the selected interaction snapshot cannot be independently verified.")
     if identity_sources["unverified_user_id"]:
         limitations.append("User identities are unverified and may be display names; collisions can invalidate personalized metrics.")
     if verified_user_ids:
@@ -420,21 +577,21 @@ def prepare(interactions, out, *, games=None, reviews=None, split="random",
     report = {"format_version": 3, "n_users": len(users), "n_items": len(items),
               "counts": dict(stats), "splits": split_stats, "limitations": limitations,
               "identity_sources": dict(identity_sources),
-              "config": {"split": split, "seed": seed, "min_user": min_user, "min_item": min_item,
+              "config": {"split": split, "coverage_policy": coverage_policy, "seed": seed, "min_user": min_user, "min_item": min_item,
                          "user_fraction": user_fraction, "allow_unverified_users": allow_unverified_users,
                          "verified_user_ids": verified_user_ids,
                          "train_fraction": train_fraction, "validation_fraction": validation_fraction,
                          "train_end_ms": train_end_ms, "validation_end_ms": validation_end_ms},
-              "text": {"file": "train_reviews.jsonl", "sha256": file_sha256(destination / "train_reviews.jsonl"),
+              "text": {"file": text_path.name, "sha256": file_sha256(text_path),
                        "policy": "only exact mapped TRAIN interaction pairs; includes both recommendation labels",
                        "max_characters_per_review": 12000, "no_holdout_reviews": True},
               "protocol": {"positive": "recommended is explicitly true; no aggregate rating weighting",
                            "dedup": "matching interaction label/timestamp snapshots collapse, filling empty text; conflicting snapshots fail",
-                           "review_dedup": "matching text uses earliest known availability timestamp; conflicting text fails",
-                           "mapping_and_core": "train positives only",
+                           "review_dedup": "first nonempty source record per TRAIN pair; conflicting later text skipped and counted" if review_conflicts == "first" else "matching text uses earliest known availability timestamp; conflicting text fails",
+                           "mapping_and_core": "supplied mapping order and split labels; no core removal" if split == "provided" and coverage_policy == "all_users" else ("supplied split labels; TRAIN-positive core; retained IDs in source mapping order" if split == "provided" else ("all source users/items with TRAIN anchors; no core removal" if coverage_policy == "all_users" else "train positives only")),
                            "negative_pool": "train catalog excluding all observed training pairs",
                            "validation_seen": "union of train and validation observations; use for test exclusions",
-                           "metadata": "display only; no aggregate ratings/counts as model inputs",
+                           "metadata": "same-source title/categories/genres/tags/description may be content features; no aggregate ratings/counts as model inputs",
                            "scaling": "raw input and dedup stream through SQLite; mapped arrays/users/items still require RAM"}}
     result = PreparedData(users, items, arrays, catalog, report)
     result.save(destination)

@@ -19,6 +19,7 @@ __all__ = [
     "RankingModel",
     "RankingEvaluationData",
     "RankingProviderProtocol",
+    "ScoringRankingProviderProtocol",
     "validate_interactions",
 ]
 
@@ -156,6 +157,9 @@ class RankingEvaluationData:
     get_seen_items: Callable[[int], frozenset[int]]
     has_positive_train: Callable[[int], bool]
     data_fingerprint: str
+    # Distinct positive TRAIN items, used only when cohort analysis is enabled.
+    # None preserves the original eight-argument constructor and ranking path.
+    get_positive_train_count: Callable[[int], int] | None = None
 
 
 class RankingProviderProtocol(Protocol):
@@ -171,6 +175,22 @@ class RankingProviderProtocol(Protocol):
         top_k: int,
         seen_items: frozenset[int],
     ) -> Sequence[ScoredItem]:
+        ...
+
+
+class ScoringRankingProviderProtocol(RankingProviderProtocol, Protocol):
+    """Optional full-scoring capability for ranking providers used with AUC.
+
+    One finite real score must be returned per requested internal item ID,
+    preserving candidate order. IDs/history/mapping and score validation belong
+    to the evaluator. A rank-only provider remains valid for ranking metrics.
+    """
+
+    def score_items(
+        self,
+        user_id: int,
+        item_ids: Sequence[int],
+    ) -> Iterable[float]:
         ...
 
 

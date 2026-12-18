@@ -6,7 +6,7 @@ from src.contracts.exceptions import (
     UnknownUserError,
 )
 from src.service.recommendation_service import RecommendationService
-from tests.service.conftest import (
+from tests.service.helpers import (
     StubDataset,
     StubModel,
 )

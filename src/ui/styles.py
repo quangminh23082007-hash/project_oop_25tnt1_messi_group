@@ -25,73 +25,64 @@ def load_clean_css() -> None:
             padding-bottom: 3rem;
         }
 
-        .item-card {
-            background-color: #181e26;
+        .game-title {
+            font-size: 18px;
+            line-height: 22px;
+            font-weight: 600;
+            color: #e6edf3;
+            overflow-wrap: anywhere;
+        }
+
+        .game-price {
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 20px;
+            color: #e6edf3;
+        }
+
+        .game-meta, [data-testid="stCaptionContainer"] p {
+            color: #a5b2c0;
+            font-size: 13px;
+            line-height: 18px;
+        }
+
+        .compare-card {
+            display: grid;
+            grid-template-columns: 92px minmax(0, 1fr);
+            align-items: start;
+            gap: 10px;
+            padding: 10px;
             border: 1px solid #2c3542;
+            border-radius: 8px;
+            background: #181e26;
+        }
+
+        .compare-art img {
+            width: 92px;
+            height: 43px;
+            display: block;
             border-radius: 4px;
-            padding: 14px 18px;
-            margin-bottom: 12px;
         }
 
-        .poster-img {
-            width: 100%;
-            max-width: 220px;
-            border-radius: 3px;
-            border: 1px solid #2c3542;
-        }
+        .compare-art .badge-rank { margin-top: 6px; }
 
-        .poster-placeholder {
-            width: 100%;
-            max-width: 220px;
-            height: 102px;
-            background-color: #222933;
-            border: 1px dashed #3d4756;
-            border-radius: 3px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: #8b949e;
-            font-size: 0.8rem;
-        }
-
-        .poster-frame {
-            width: 100%;
-            max-width: 220px;
-            min-height: 102px;
-            background-color: #222933;
-            border: 1px solid #2c3542;
-            border-radius: 3px;
+        .compare-card .game-title {
+            font-size: 17px;
+            height: 44px;
             overflow: hidden;
-            display: flex;
-            align-items: center;
-            justify-content: center;
+            display: -webkit-box;
+            -webkit-line-clamp: 2;
+            -webkit-box-orient: vertical;
         }
 
-        .poster-frame img {
-            display: block;
-            width: 100%;
-            height: auto;
+        .compare-card .game-meta {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
-        .poster-frame span {
-            display: none;
-            color: #8b949e;
-            font-size: 0.8rem;
-        }
-
-        .poster-frame.poster-missing span {
-            display: block;
-        }
-
-        .poster-placeholder span {
-            color: #8b949e;
-        }
-
-        .meta-text {
-            color: #8b949e;
-            font-size: 0.85rem;
-            margin-top: 4px;
-        }
+        [data-baseweb="tab"][aria-selected="true"] { color: #63a4ff; }
+        [data-baseweb="tab-highlight"] { background-color: #1f6feb; }
 
         .fallback-box {
             background-color: #231c0e;
@@ -114,7 +105,7 @@ def load_clean_css() -> None:
         }
 
         .section-label {
-            color: #8b949e;
+            color: #a5b2c0;
             font-size: 0.78rem;
             letter-spacing: 0.08em;
             text-transform: uppercase;

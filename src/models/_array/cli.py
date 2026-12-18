@@ -38,6 +38,13 @@ def parser():
     features.add_argument("--worker-timeout", type=float, default=600, help="Seconds allowed for worker startup or a dispatched chunk")
     features.add_argument("--max-tokens", type=int, default=256)
     features.add_argument("--max-reviews-per-item", type=int, default=4)
+    features.add_argument("--selection", choices=("first", "balanced"), default="first")
+    features.add_argument("--selection-seed", type=int, default=42)
+    features.add_argument("--aggregation", choices=("mean", "sentiment-concat"), default="mean")
+    cleaning = features.add_mutually_exclusive_group()
+    cleaning.add_argument("--clean-reviews", dest="clean_reviews", action="store_true")
+    cleaning.add_argument("--no-clean-reviews", dest="clean_reviews", action="store_false")
+    features.set_defaults(clean_reviews=False)
     features.add_argument("--embedding-dimension", type=int)
     features.add_argument("--local-files-only", action="store_true")
 
@@ -58,6 +65,23 @@ def parser():
     train.add_argument("--k", type=int, default=10)
     train.add_argument("--eval-max-users", type=int, default=1000,
                        help="Fixed validation user sample, 0 means all")
+
+    graph = commands.add_parser("train-lightgcn", help="Train LightGCN on the frozen prepared TRAIN graph")
+    graph.add_argument("--data", required=True)
+    graph.add_argument("--out", required=True)
+    graph.add_argument("--device", default="cuda:0")
+    graph.add_argument("--factors", type=int, default=64)
+    graph.add_argument("--layers", type=int, default=2)
+    graph.add_argument("--epochs", type=int, default=100)
+    graph.add_argument("--learning-rate", type=float, default=.01)
+    graph.add_argument("--reg", type=float, default=1e-4)
+    graph.add_argument("--patience", type=int, default=10)
+    graph.add_argument("--graph-updates-per-epoch", type=int, default=4)
+    graph.add_argument("--batch-size", type=int, default=32768)
+    graph.add_argument("--k", type=int, default=10)
+    graph.add_argument("--eval-max-users", type=int, default=2000)
+    graph.add_argument("--seed", type=int, default=42)
+    graph.add_argument("--compare-bpr")
 
     ev = commands.add_parser("evaluate", help="Evaluate against the identical prepared data split")
     ev.add_argument("--data", required=True)
@@ -134,6 +158,11 @@ def main(argv=None):
         save_bundle(args.out, model, popularity, data)
         save_bundle(Path(args.out) / "cpu", model, popularity, data, compact=True)
         write_json(Path(args.out) / "validation.json", output)
+    elif args.command == "train-lightgcn":
+        from ..lightgcn_training import train_lightgcn
+        kwargs=vars(args).copy(); kwargs.pop("command")
+        kwargs["data_dir"]=kwargs.pop("data")
+        output=train_lightgcn(**kwargs)
     elif args.command == "evaluate":
         from .data import PreparedData, write_json
         from .evaluation import evaluate

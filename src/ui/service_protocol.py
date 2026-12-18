@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Optional, Protocol, Sequence
+from typing import Any, Optional, Protocol, Sequence, runtime_checkable
 
 from src.contracts.dto import GameItem, RecommendationResult
+from src.contracts.interfaces import MultiModelRecommendationService
 
 
 class UIRecommendationService(Protocol):
@@ -22,6 +23,12 @@ class UIRecommendationService(Protocol):
 
     @property
     def supports_catalog_filters(self) -> bool: ...
+
+    @property
+    def supports_price_filter(self) -> bool: ...
+
+    @property
+    def price_currency(self) -> Optional[str]: ...
 
     def recommend_games(
         self,
@@ -52,4 +59,12 @@ class UIRecommendationService(Protocol):
     def get_available_genres(self) -> Sequence[str]: ...
 
 
-__all__ = ["UIRecommendationService"]
+@runtime_checkable
+class UIComparisonService(MultiModelRecommendationService, Protocol):
+    """Optional comparison capability for the UI adapter."""
+
+    @property
+    def supports_model_comparison(self) -> bool: ...
+
+
+__all__ = ["UIRecommendationService", "UIComparisonService"]

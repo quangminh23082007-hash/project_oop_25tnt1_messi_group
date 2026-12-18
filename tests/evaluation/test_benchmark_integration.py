@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from conftest import legacy_fingerprint, make_legacy_fixture
+from tests.evaluation.helpers import legacy_fingerprint, make_legacy_fixture
 from src.contracts.exceptions import DataValidationError
 
 
@@ -117,6 +118,8 @@ class BenchmarkIntegrationTests(unittest.TestCase):
                 self.assertTrue(set(recommended).isdisjoint(excluded))
         self.assertEqual(read_csv(paths["skipped_users"]), [])
         recorded = json.loads(paths["run_config"].read_text(encoding="utf-8"))
+        self.assertEqual(recorded["artifacts"]["summary_sha256"],
+                         hashlib.sha256(paths["summary"].read_bytes()).hexdigest())
         self.assertIs(recorded["recomputed_metrics"], True)
         self.assertEqual(recorded["mode"], "benchmark")
         self.assertEqual(recorded["evaluation"]["history"], "train_seen")
@@ -148,6 +151,23 @@ class BenchmarkIntegrationTests(unittest.TestCase):
         self.assertEqual(recorded["evaluation"]["history"], "validation_seen")
         self.assertEqual(recorded["evaluation"]["selected_user_count"], 1)
         self.assertEqual(recorded["evaluation"]["eligible_user_count"], 2)
+
+    def test_compact_lightgcn_scores_on_the_same_test_cohort(self):
+        fixture = make_legacy_fixture(self.root, include_lightgcn=True)
+        lightgcn = fixture["bundles"]["lightgcn"]
+        self.config["models"].insert(2, {
+            "kind": "lightgcn", "name": "LightGCN", "model_dir": str(lightgcn),
+        })
+        paths = self.run_benchmark(split="test")
+        summary = {row["model_name"]: row for row in read_csv(paths["summary"])}
+        self.assertEqual(summary["LightGCN"]["status"], "ok")
+        self.assertEqual(summary["LightGCN"]["Recall@1"], summary["BPR"]["Recall@1"])
+        self.assertEqual(summary["LightGCN"]["NDCG@3"], summary["BPR"]["NDCG@3"])
+        records = read_csv(paths["per_user"])
+        self.assertEqual(
+            {row["user_id"] for row in records if row["model_name"] == "LightGCN"},
+            {row["user_id"] for row in records if row["model_name"] == "BPR"},
+        )
 
     def test_changed_prepared_fingerprint_is_rejected(self):
         report_path = self.fixture["prepared_dir"] / "report.json"
